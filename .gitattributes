@@ -1,0 +1,2 @@
+*.sh text eol=lf
+resources/dungeon/curricula/*.txt text eol=lf
