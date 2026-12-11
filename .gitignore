@@ -1,0 +1,30 @@
+# Binaries & build artifacts
+puffer_llm
+puffer_llm.*
+build/
+*.o
+*.so
+
+# Model weights, caches, runs & logs
+cache/
+llm/cache/
+runs/
+logs/
+*.pufllm
+*.pufckpt
+*.pufckpt.*
+*.puftok
+*.pufdata
+*.pufgrpo
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# OS / Editor
+.DS_Store
+.vscode/
