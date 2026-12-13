@@ -14,6 +14,8 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <signal.h>
+#include <poll.h>
+#include <errno.h>
 #endif
 
 // ============================================================================
@@ -241,9 +243,12 @@ static IpcJson ipc_json_parse(const std::string& line) {
 struct IpcInteractiveEnv : public LLMInteractiveEnv {
 #ifndef _WIN32
     pid_t child_pid = -1;
+    int from_fd = -1;
 #endif
     FILE* to_worker = nullptr;
     FILE* from_worker = nullptr;
+    std::string rx_buf;
+    int rpc_timeout_ms = 120000;
 
     int n_tasks = 0;
     std::string sys_prompt;
@@ -287,13 +292,44 @@ struct IpcInteractiveEnv : public LLMInteractiveEnv {
         tr.level_index = o.get_int("level_index", tr.level_index);
     }
 
-    IpcJson rpc(const std::string& req_json) {
-        LLM_CHECK(to_worker != nullptr && from_worker != nullptr, "IPC worker not running");
-        size_t wn = fwrite(req_json.data(), 1, req_json.size(), to_worker);
-        LLM_CHECK(wn == req_json.size(), "IPC write failed");
-        fputc('\n', to_worker);
-        fflush(to_worker);
-
+    std::string read_line_with_timeout() {
+#ifndef _WIN32
+        char buf[4096];
+        while (true) {
+            size_t nl = rx_buf.find('\n');
+            if (nl != std::string::npos) {
+                std::string line = rx_buf.substr(0, nl + 1);
+                rx_buf.erase(0, nl + 1);
+                return line;
+            }
+            struct pollfd pfd;
+            pfd.fd = from_fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, rpc_timeout_ms);
+            if (pr == 0) {
+                fprintf(stderr, "[IPC TIMEOUT] Worker did not respond within %d ms — killing hung worker (pid=%d)\n",
+                        rpc_timeout_ms, (int)child_pid);
+                if (child_pid > 0) {
+                    kill(child_pid, SIGKILL);
+                    waitpid(child_pid, nullptr, 0);
+                    child_pid = -1;
+                }
+                exit(1);
+            }
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                fprintf(stderr, "[IPC] poll() error: %s\n", strerror(errno));
+                exit(1);
+            }
+            ssize_t rn = read(from_fd, buf, sizeof(buf));
+            if (rn <= 0) {
+                fprintf(stderr, "[IPC] Worker closed stdout unexpectedly while waiting for response!\n");
+                exit(1);
+            }
+            rx_buf.append(buf, (size_t)rn);
+        }
+#else
         std::string line;
         char buf[4096];
         while (true) {
@@ -302,8 +338,19 @@ struct IpcInteractiveEnv : public LLMInteractiveEnv {
                 exit(1);
             }
             line.append(buf);
-            if (!line.empty() && line.back() == '\n') break;
+            if (!line.empty() && line.back() == '\n') return line;
         }
+#endif
+    }
+
+    IpcJson rpc(const std::string& req_json) {
+        LLM_CHECK(to_worker != nullptr && from_worker != nullptr, "IPC worker not running");
+        size_t wn = fwrite(req_json.data(), 1, req_json.size(), to_worker);
+        LLM_CHECK(wn == req_json.size(), "IPC write failed");
+        fputc('\n', to_worker);
+        fflush(to_worker);
+
+        std::string line = read_line_with_timeout();
         IpcJson resp = ipc_json_parse(line);
         if (!resp.get_bool("ok", true)) {
             std::string err = resp.get_str("error", "unknown worker error");
@@ -334,9 +381,14 @@ struct IpcInteractiveEnv : public LLMInteractiveEnv {
         close(p_in[0]);
         close(p_out[1]);
         child_pid = pid;
+        from_fd = p_out[0];
         to_worker = fdopen(p_in[1], "w");
         from_worker = fdopen(p_out[0], "r");
         LLM_CHECK(to_worker != nullptr && from_worker != nullptr, "IPC fdopen() failed");
+        if (const char* tenv = getenv("GAMEGYM_IPC_TIMEOUT_SEC")) {
+            int secs = atoi(tenv);
+            if (secs > 0) rpc_timeout_ms = secs * 1000;
+        }
 
         char numbuf[512];
         snprintf(numbuf, sizeof(numbuf),
