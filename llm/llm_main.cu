@@ -236,6 +236,7 @@ int main(int argc, char** argv) {
         else if (match_arg(argv[i], "--ce-chunk=", &v)) tc.ce_chunk_tokens = atoi(v);
         else if (match_arg(argv[i], "--backend=", &v)) snprintf(tc.backend, sizeof(tc.backend), "%s", v);
         else if (match_arg(argv[i], "--env=", &v)) snprintf(mc.env_name, sizeof(mc.env_name), "%s", v);
+        else if (match_arg(argv[i], "--env-cmd=", &v)) snprintf(mc.env_cmd, sizeof(mc.env_cmd), "%s", v);
         else if (match_arg(argv[i], "--tokenizer=", &v)) snprintf(mc.tokenizer_path, sizeof(mc.tokenizer_path), "%s", v);
         else if (match_arg(argv[i], "--dump=", &v)) snprintf(mc.dump_path, sizeof(mc.dump_path), "%s", v);
         else if (match_arg(argv[i], "--curriculum=", &v)) snprintf(mc.curriculum_path, sizeof(mc.curriculum_path), "%s", v);
@@ -273,15 +274,21 @@ int main(int argc, char** argv) {
         run_generate_cli(model_path, tokens_csv, tc.micro_batch_size, max_new, temp, top_k, top_p,
             (uint64_t)tc.seed, tc.backend, tc.use_cudagraphs != 0, tc.qlora != 0);
     } else if (strcmp(mode, "grpo") == 0) {
-        LLM_CHECK(model_path[0] && data_path[0], "grpo requires --model and --data");
-        if (strcmp(mc.env_name, "dungeon") == 0) {
+        LLM_CHECK(model_path[0], "grpo requires --model");
+        if (strcmp(mc.env_name, "dungeon") == 0 || strcmp(mc.env_name, "ipc") == 0) {
+            if (strcmp(mc.env_name, "dungeon") == 0) {
+                LLM_CHECK(data_path[0], "grpo --env=dungeon requires --data");
+            } else {
+                LLM_CHECK(mc.env_cmd[0], "grpo --env=ipc requires --env-cmd");
+            }
             if (!seq_explicit) tc.seq_len = 4096;
             if (!batch_explicit) gc.train_micro_batch = 1;
             run_grpo_multiturn(model_path, data_path, out_path, tc, lc, gc, mc, resume_path, ckpt_out_path);
         } else if (strcmp(mc.env_name, "gsm8k") == 0) {
+            LLM_CHECK(data_path[0], "grpo --env=gsm8k requires --data");
             run_grpo(model_path, data_path, out_path, tc, lc, gc, resume_path, ckpt_out_path);
         } else {
-            fprintf(stderr, "Unknown --env=%s (expected gsm8k|dungeon)\n", mc.env_name);
+            fprintf(stderr, "Unknown --env=%s (expected gsm8k|dungeon|ipc)\n", mc.env_name);
             return 1;
         }
     } else if (strcmp(mode, "eval_gsm8k") == 0) {
@@ -291,12 +298,21 @@ int main(int argc, char** argv) {
     } else if (strcmp(mode, "golden_dungeon") == 0) {
         LLM_CHECK(data_path[0], "golden_dungeon requires --data");
         run_golden_dungeon(data_path, mc, out_path, eval_limit, seq_explicit ? tc.seq_len : 4096);
-    } else if (strcmp(mode, "eval_dungeon") == 0) {
-        LLM_CHECK(model_path[0] && data_path[0], "eval_dungeon requires --model and --data");
+    } else if (strcmp(mode, "eval_dungeon") == 0 || strcmp(mode, "eval_env") == 0) {
+        LLM_CHECK(model_path[0], "eval requires --model");
+        if (mc.env_cmd[0] && strcmp(mc.env_name, "gsm8k") == 0) {
+            snprintf(mc.env_name, sizeof(mc.env_name), "ipc");
+        }
+        if (strcmp(mc.env_name, "ipc") == 0) {
+            LLM_CHECK(mc.env_cmd[0], "eval --env=ipc requires --env-cmd");
+        } else {
+            snprintf(mc.env_name, sizeof(mc.env_name), "dungeon");
+            LLM_CHECK(data_path[0], "eval_dungeon requires --data");
+        }
         if (!seq_explicit) tc.seq_len = 4096;
         run_eval_dungeon(model_path, data_path, tc, mc, eval_limit, temp, top_k, top_p, resume_path);
     } else {
-        fprintf(stderr, "Unknown mode: %s (expected sft|bench|generate|grpo|eval_gsm8k|eval_dungeon)\n", mode);
+        fprintf(stderr, "Unknown mode: %s (expected sft|bench|generate|grpo|eval_gsm8k|eval_dungeon|eval_env)\n", mode);
         return 1;
     }
     return 0;
