@@ -247,7 +247,7 @@ struct IpcInteractiveEnv : public LLMInteractiveEnv {
 #endif
     FILE* to_worker = nullptr;
     std::string rx_buf;
-    int rpc_timeout_ms = 180000;
+    int rpc_timeout_ms = 300000;
 
     int n_tasks = 0;
     std::string sys_prompt;
