@@ -246,7 +246,6 @@ struct IpcInteractiveEnv : public LLMInteractiveEnv {
     int from_fd = -1;
 #endif
     FILE* to_worker = nullptr;
-    FILE* from_worker = nullptr;
     std::string rx_buf;
     int rpc_timeout_ms = 180000;
 
@@ -308,10 +307,10 @@ struct IpcInteractiveEnv : public LLMInteractiveEnv {
             pfd.revents = 0;
             int pr = poll(&pfd, 1, rpc_timeout_ms);
             if (pr == 0) {
-                fprintf(stderr, "[IPC TIMEOUT] Worker did not respond within %d ms — killing hung worker (pid=%d)\n",
+                fprintf(stderr, "[IPC TIMEOUT] Worker did not respond within %d ms — killing worker process group (pgid=%d)\n",
                         rpc_timeout_ms, (int)child_pid);
                 if (child_pid > 0) {
-                    kill(child_pid, SIGKILL);
+                    kill(-child_pid, SIGKILL);
                     waitpid(child_pid, nullptr, 0);
                     child_pid = -1;
                 }
@@ -330,21 +329,14 @@ struct IpcInteractiveEnv : public LLMInteractiveEnv {
             rx_buf.append(buf, (size_t)rn);
         }
 #else
-        std::string line;
-        char buf[4096];
-        while (true) {
-            if (!fgets(buf, sizeof(buf), from_worker)) {
-                fprintf(stderr, "[IPC] Worker closed stdout unexpectedly while waiting for response!\n");
-                exit(1);
-            }
-            line.append(buf);
-            if (!line.empty() && line.back() == '\n') return line;
-        }
+        (void)rx_buf;
+        LLM_CHECK(false, "--env=ipc is only supported on Linux/WSL");
+        return "";
 #endif
     }
 
     IpcJson rpc(const std::string& req_json) {
-        LLM_CHECK(to_worker != nullptr && from_worker != nullptr, "IPC worker not running");
+        LLM_CHECK(to_worker != nullptr && from_fd >= 0, "IPC worker not running");
         size_t wn = fwrite(req_json.data(), 1, req_json.size(), to_worker);
         LLM_CHECK(wn == req_json.size(), "IPC write failed");
         fputc('\n', to_worker);
@@ -371,6 +363,7 @@ struct IpcInteractiveEnv : public LLMInteractiveEnv {
         pid_t pid = fork();
         LLM_CHECK(pid >= 0, "IPC fork() failed");
         if (pid == 0) {
+            setpgid(0, 0);
             dup2(p_in[0], STDIN_FILENO);
             dup2(p_out[1], STDOUT_FILENO);
             close(p_in[0]); close(p_in[1]);
@@ -378,13 +371,13 @@ struct IpcInteractiveEnv : public LLMInteractiveEnv {
             execl("/bin/sh", "sh", "-c", env_cmd, (char*)nullptr);
             _exit(127);
         }
+        setpgid(pid, pid);
         close(p_in[0]);
         close(p_out[1]);
         child_pid = pid;
         from_fd = p_out[0];
         to_worker = fdopen(p_in[1], "w");
-        from_worker = fdopen(p_out[0], "r");
-        LLM_CHECK(to_worker != nullptr && from_worker != nullptr, "IPC fdopen() failed");
+        LLM_CHECK(to_worker != nullptr && from_fd >= 0, "IPC fdopen() failed");
         if (const char* tenv = getenv("GAMEGYM_IPC_TIMEOUT_SEC")) {
             int secs = atoi(tenv);
             if (secs > 0) rpc_timeout_ms = secs * 1000;
@@ -427,14 +420,14 @@ struct IpcInteractiveEnv : public LLMInteractiveEnv {
             fclose(to_worker);
             to_worker = nullptr;
         }
-        if (from_worker) {
-            fclose(from_worker);
-            from_worker = nullptr;
+        if (from_fd >= 0) {
+            close(from_fd);
+            from_fd = -1;
         }
         if (child_pid > 0) {
             int status = 0;
             if (waitpid(child_pid, &status, WNOHANG) == 0) {
-                kill(child_pid, SIGTERM);
+                kill(-child_pid, SIGTERM);
                 waitpid(child_pid, &status, 0);
             }
             child_pid = -1;
