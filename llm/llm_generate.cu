@@ -1796,7 +1796,7 @@ struct LLMGenerator {
     void prefill(const int* tokens_d, int B, int P_len, cudaStream_t stream,
             const int* prompt_starts_d = nullptr) {
         const auto& c = m->cfg;
-        int L = c.num_layers, H = c.hidden_size, V = c.vocab_size;
+        int L = c.num_layers, H = c.hidden_size;
         int nh = c.num_heads, nkv = c.num_kv_heads, d = c.head_dim;
         int q_dim = c.q_dim(), q_proj_dim = c.q_proj_dim(), kv_dim = c.kv_dim(), qkv_dim = c.qkv_dim();
         int F = c.intermediate_size, group = c.group_size();
@@ -1990,7 +1990,7 @@ struct LLMGenerator {
         // Only compute final RMSNorm + LM Head on the last prompt token!
         llm_gather_last_tok_kernel<<<llm_grid((long)B * H), LLM_BLOCK_SIZE, 0, stream>>>(tmp_h, pf_x, B, P_len, H);
         launch_llm_rmsnorm_fwd(h_last, nullptr, tmp_h, m->final_norm, B, H, c.rms_norm_eps, stream, c.norm_add_one);
-        m->be->linear_fwd(h_last, m->lm_head, logits, B, V, H, stream);
+        m->lm_head_rollout_fwd(h_last, logits, B, stream);
     }
 
     // Single-token decode step at position `pos` (or dynamic `*pos_d` / per-seq `pos_b_d`!).
@@ -1998,7 +1998,7 @@ struct LLMGenerator {
             const int* prompt_starts_d = nullptr, const int* pos_d = nullptr,
             const int* pos_b_d = nullptr, const unsigned char* finished_d = nullptr) {
         const auto& c = m->cfg;
-        int L = c.num_layers, H = c.hidden_size, V = c.vocab_size;
+        int L = c.num_layers, H = c.hidden_size;
         int nh = c.num_heads, nkv = c.num_kv_heads, d = c.head_dim;
         int q_dim = c.q_dim(), q_proj_dim = c.q_proj_dim(), kv_dim = c.kv_dim(), qkv_dim = c.qkv_dim();
         int F = c.intermediate_size;
@@ -2165,7 +2165,7 @@ struct LLMGenerator {
         }
 
         launch_llm_rmsnorm_fwd(h_last, nullptr, x_cur, m->final_norm, B, H, c.rms_norm_eps, stream, c.norm_add_one);
-        m->be->linear_fwd(h_last, m->lm_head, logits, B, V, H, stream);
+        m->lm_head_rollout_fwd(h_last, logits, B, stream);
     }
 
     // Ragged-Varlen Multi-Turn KV/GDN-cache append: processes ONLY the `N_tot = sum(h_slot_len)` real tokens
@@ -2543,7 +2543,7 @@ struct LLMGenerator {
         if (did_sync) {
             const auto& c = m->cfg;
             launch_llm_rmsnorm_fwd(h_last, nullptr, tmp_h, m->final_norm, B, c.hidden_size, c.rms_norm_eps, gen_stream, c.norm_add_one);
-            m->be->linear_fwd(h_last, m->lm_head, logits, B, c.vocab_size, c.hidden_size, gen_stream);
+            m->lm_head_rollout_fwd(h_last, logits, B, gen_stream);
         }
 
         // 2. Initialize per-turn finished flags & per-sequence KV positions

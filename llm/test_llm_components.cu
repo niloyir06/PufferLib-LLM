@@ -1737,6 +1737,96 @@ static void cmd_flash_decode_parity() {
 #endif
 }
 
+// Verify Milestone 4: Block-128 W8A16 FP8 lm_head parity & speedup on Qwen3.5-4B exact shape (V=248320, H=2560, B=64)
+static void cmd_fp8_lm_head_parity() {
+#if defined(LLM_PRECISION_FLOAT)
+    printf("[SKIP] fp8_lm_head_parity (BF16 only)\n");
+#else
+    LLMBackend be;
+    be.init("auto", 0, false);
+    const int V = 248320, H = 2560, B = 64;
+    LLMFP8Context ctx;
+    ctx.init(&be, 0, 0);
+
+    size_t w_n = (size_t)V * H, x_n = (size_t)B * H, y_n = (size_t)B * V;
+    std::vector<__nv_bfloat16> hX(x_n), hW(w_n);
+    uint64_t rng = 0x517CC1B727220A95ULL;
+    auto next_f = [&]() {
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        return (((float)(int)((rng >> 33) & 0xFFFF) / 32768.0f) - 1.0f) * 0.05f;
+    };
+    for (size_t i = 0; i < x_n; i++) hX[i] = llm_from_f32(next_f() * 20.0f);
+    for (size_t i = 0; i < w_n; i++) hW[i] = llm_from_f32(next_f());
+    // Inject strong argmax signal per batch row so top-1 accuracy mirrors real sharp logits
+    for (int b = 0; b < B; b++) {
+        int tgt = (b * 3877 + 13) % V;
+        for (int k = 0; k < H; k++) hW[(size_t)tgt * H + k] = llm_from_f32(llm_to_f32(hX[(size_t)b * H + k]) * 0.08f);
+    }
+
+    __nv_bfloat16 *dX = nullptr, *dW = nullptr, *dY_bf16 = nullptr, *dY_fp8 = nullptr;
+    LLMFP8Weight fW{};
+    fW.rows = V; fW.cols = H;
+    LLM_CUDA_CHECK(cudaMalloc(&dX, x_n * sizeof(__nv_bfloat16)));
+    LLM_CUDA_CHECK(cudaMalloc(&dW, w_n * sizeof(__nv_bfloat16)));
+    LLM_CUDA_CHECK(cudaMalloc(&dY_bf16, y_n * sizeof(__nv_bfloat16)));
+    LLM_CUDA_CHECK(cudaMalloc(&dY_fp8, y_n * sizeof(__nv_bfloat16)));
+    LLM_CUDA_CHECK(cudaMalloc(&fW.data, w_n * sizeof(__nv_fp8_e4m3)));
+    LLM_CUDA_CHECK(cudaMalloc(&fW.blk_scales, (size_t)V * (H / 128) * sizeof(float)));
+    LLM_CUDA_CHECK(cudaMemcpy(dX, hX.data(), x_n * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    LLM_CUDA_CHECK(cudaMemcpy(dW, hW.data(), w_n * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    LLMFP8Context::quantize_weight_blk128(fW, dW, V, H, 0);
+
+    be.linear_fwd(dX, dW, dY_bf16, B, V, H, 0);
+    ctx.linear_w8a16(&be, dX, fW, dW, dY_fp8, B, V, H, 0);
+    LLM_CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<__nv_bfloat16> hY_bf16(y_n), hY_fp8(y_n);
+    LLM_CUDA_CHECK(cudaMemcpy(hY_bf16.data(), dY_bf16, y_n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    LLM_CUDA_CHECK(cudaMemcpy(hY_fp8.data(), dY_fp8, y_n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    double dot = 0, na = 0, nb = 0, sig = 0, err = 0;
+    int top1_ok = 0;
+    for (int b = 0; b < B; b++) {
+        int arg_a = 0, arg_b = 0;
+        float max_a = -1e30f, max_b = -1e30f;
+        for (int v = 0; v < V; v++) {
+            size_t idx = (size_t)b * V + v;
+            float a = llm_to_f32(hY_bf16[idx]), fv = llm_to_f32(hY_fp8[idx]);
+            if (a > max_a) { max_a = a; arg_a = v; }
+            if (fv > max_b) { max_b = fv; arg_b = v; }
+            dot += (double)a * fv; na += (double)a * a; nb += (double)fv * fv;
+            sig += (double)a * a; err += (double)(a - fv) * (a - fv);
+        }
+        if (arg_a == arg_b) top1_ok++;
+    }
+    double cosv = dot / (sqrt(na * nb) + 1e-12);
+    double sqnr = 10.0 * log10((sig + 1e-12) / (err + 1e-12));
+
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0); cudaEventCreate(&e1);
+    const int ITERS = 20;
+    cudaEventRecord(e0);
+    for (int it = 0; it < ITERS; it++) be.linear_fwd(dX, dW, dY_bf16, B, V, H, 0);
+    cudaEventRecord(e1); cudaEventSynchronize(e1);
+    float ms_bf16 = 0; cudaEventElapsedTime(&ms_bf16, e0, e1); ms_bf16 /= ITERS;
+
+    cudaEventRecord(e0);
+    for (int it = 0; it < ITERS; it++) ctx.linear_w8a16(&be, dX, fW, dW, dY_fp8, B, V, H, 0);
+    cudaEventRecord(e1); cudaEventSynchronize(e1);
+    float ms_fp8 = 0; cudaEventElapsedTime(&ms_fp8, e0, e1); ms_fp8 /= ITERS;
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+
+    printf("  [M4 lm_head V=%d H=%d B=%d] cos=%.6f SQNR=%.2f dB top1=%d/%d | bf16=%.3fms -> w8a16_fp8=%.3fms (%.2fx)\n",
+        V, H, B, cosv, sqnr, top1_ok, B, ms_bf16, ms_fp8, ms_bf16 / (ms_fp8 + 1e-6f));
+    LLM_CHECK(cosv > 0.999 && top1_ok == B, "M4 FP8 lm_head parity mismatch!");
+
+    cudaFree(dX); cudaFree(dW); cudaFree(dY_bf16); cudaFree(dY_fp8);
+    cudaFree(fW.data); cudaFree(fW.blk_scales);
+    ctx.free_all();
+    be.destroy();
+    printf("[PASS] fp8_lm_head_parity\n");
+#endif
+}
+
 int main(int argc, char** argv) {
     LLM_CHECK(argc >= 2, "usage: test_llm_components lora_parity|grpo_parity|optim_test|gen_leftpad|gsm8k_verifier ...");
     if (strcmp(argv[1], "lora_parity") == 0) {
@@ -1766,6 +1856,8 @@ int main(int argc, char** argv) {
         cmd_flash_prefill_append_parity();
     } else if (strcmp(argv[1], "flash_decode_parity") == 0) {
         cmd_flash_decode_parity();
+    } else if (strcmp(argv[1], "fp8_lm_head_parity") == 0) {
+        cmd_fp8_lm_head_parity();
     } else if (strcmp(argv[1], "speedup_parity") == 0) {
         cmd_speedup_parity_test();
     } else if (strcmp(argv[1], "mt_gen_parity") == 0) {

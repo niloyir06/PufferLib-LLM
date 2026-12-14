@@ -163,6 +163,7 @@ struct LLMModel {
     LLMLayerWeights* layers = nullptr;
     llm_t* final_norm = nullptr;  // (H,)
     llm_t* lm_head = nullptr;     // (V, H) — aliases embed if tie_word_embeddings==1
+    LLMFP8Weight fp8_lm_head{};   // Block-128 W8A16 FP8 lm_head for rollout decode (when lm_head is frozen!)
     float* rope_inv_freq = nullptr; // (head_dim/2,) exact RoPE inverse frequencies (supports Llama-3.1/3.2 scaling!)
     float  h_rope_inv_freq[128] = {};
 
@@ -420,6 +421,16 @@ struct LLMModel {
         be->linear_bwd_dx(dY, q_dequant_buf[0], dX, M, Out, In, stream);
     }
 
+    // Rollout-only LM head forward: uses Block-128 W8A16 FP8 when lm_head is frozen and B <= LLM_FP8_W8A16_MAX_M
+    // (halves 1.27 GB -> 0.63 GB GDDR6 weight read on Qwen3.5 V=248,320!). Training/KL always uses exact BF16 lm_head.
+    void lm_head_rollout_fwd(const llm_t* h_last, llm_t* logits_out, int B, cudaStream_t stream) const {
+        if (!is_qlora && is_fp8_lora && fp8_lm_head.data && B <= LLM_FP8_W8A16_MAX_M) {
+            fp8_ctx.linear_w8a16(be, h_last, fp8_lm_head, lm_head, logits_out, B, cfg.vocab_size, cfg.hidden_size, stream);
+        } else {
+            be->linear_fwd(h_last, lm_head, logits_out, B, cfg.vocab_size, cfg.hidden_size, stream);
+        }
+    }
+
     // Pre-quantize all frozen base linear layers to Block-128 FP8 E4M3 ONCE for W8A16 decode/rollouts!
     // Zero transposed W^T allocation (saves 3.6 GB VRAM on 4B models) and zero activation quantization!
     void init_fp8_weights(bool need_backward_T = false, size_t min_act_elems = 0) {
@@ -449,6 +460,10 @@ struct LLMModel {
             reg_blk(layers[l].fp8_gate_up, 2 * F,   H);
             reg_blk(layers[l].fp8_down,    H,       F);
         }
+        bool quant_lm_head = (lora_cfg.enabled() || d_lm_head == nullptr) && (cfg.vocab_size % 32 == 0) && (H % LLM_FP8_BLK_SIZE == 0);
+        if (quant_lm_head) {
+            reg_blk(fp8_lm_head, cfg.vocab_size, H);
+        }
         if (fp8_w_alloc.count > 0) {
             fp8_w_alloc.allocate(true);
             for (int l = 0; l < L; l++) {
@@ -461,6 +476,9 @@ struct LLMModel {
                 }
                 if (layers[l].fp8_gate_up.data) LLMFP8Context::quantize_weight_blk128(layers[l].fp8_gate_up, layers[l].w_gate_up, 2 * F,   H,     0);
                 if (layers[l].fp8_down.data)    LLMFP8Context::quantize_weight_blk128(layers[l].fp8_down,    layers[l].w_down,    H,       F,     0);
+            }
+            if (fp8_lm_head.data) {
+                LLMFP8Context::quantize_weight_blk128(fp8_lm_head, lm_head, cfg.vocab_size, H, 0);
             }
             LLM_CUDA_CHECK(cudaDeviceSynchronize());
         }
