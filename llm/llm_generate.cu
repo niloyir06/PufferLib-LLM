@@ -1145,10 +1145,10 @@ struct LLMGenerator {
     bool use_decode_graph = true;
     int g_B = -1, g_max_new = -1, g_top_k = -1, g_eos = -2;
     float g_temp = -1.0f, g_top_p = -1.0f;
-    bool g_has_pstarts = false, g_has_lp = false, g_do_lora = false;
+    bool g_has_pstarts = false, g_has_lp = false, g_do_lora = false, g_merged_fp8 = false;
     int mt_g_B = -1, mt_g_max_turn = -1, mt_g_top_k = -1, mt_g_eos = -2;
     float mt_g_temp = -1.0f, mt_g_top_p = -1.0f;
-    bool mt_g_do_lora = false, mt_g_has_slot_seeds = false;
+    bool mt_g_do_lora = false, mt_g_has_slot_seeds = false, mt_g_merged_fp8 = false;
     int pf_max_T = 0;
 
     bool use_flash = false;
@@ -1302,6 +1302,10 @@ struct LLMGenerator {
         size_t gdn_S_layer_stride = (size_t)max_B * nv * dk * dv;
         size_t gdn_c_layer_stride = (size_t)max_B * conv_dim * 3;
         bool do_lora = m->lora_cfg.enabled() && !m->bypass_lora;
+        bool merged_fp8 = m->is_fp8_lora && m->fp8_lora_merged && !m->bypass_lora && (N <= LLM_FP8_W8A16_MAX_M);
+        auto need_lora_pf = [&](const LLMFP8Weight& fW) -> bool {
+            return do_lora && !(merged_fp8 && fW.data != nullptr);
+        };
 
         const int* doc_ptr = nullptr;
         const int* pos_ptr = nullptr;
@@ -1356,9 +1360,9 @@ struct LLMGenerator {
                     m->be->gemm_ex(false, true, N, val_dim, H, pf_u, H, m->q_dequant_buf[0], H, pf_z_ptr, in_all_dim, stream, 1.0f, 0.0f);
                     m->be->gemm_ex(false, true, N, 2 * nv, H, pf_u, H, w.w_in_ba, H, pf_ba_ptr, in_all_dim, stream, 1.0f, 0.0f);
                 } else {
-                    m->weight_linear_fwd(pf_u, w.w_in_all, w.q_in_qkv, pf_gdn_in_all, N, in_all_dim, H, stream, &w.fp8_in_all, max_B * pf_max_T);
+                    m->weight_linear_fwd(pf_u, w.w_in_all, w.q_in_qkv, pf_gdn_in_all, N, in_all_dim, H, stream, &w.fp8_in_all, max_B * pf_max_T, true);
                 }
-                if (do_lora) m->lora_gdn_in_fwd(pf_u, m->lora[l], pf_lora_tmp, pf_gdn_in_all, N, H, conv_dim, val_dim, in_all_dim, stream);
+                if (need_lora_pf(w.fp8_in_all)) m->lora_gdn_in_fwd(pf_u, m->lora[l], pf_lora_tmp, pf_gdn_in_all, N, H, conv_dim, val_dim, in_all_dim, stream);
 
                 llm_gdn_conv1d_silu_varlen_append_kernel<<<llm_grid((long)B * conv_dim), LLM_BLOCK_SIZE, 0, stream>>>(
                     pf_gdn_conv_out, conv_layer, pf_gdn_in_all, w.w_conv1d, d_slot_off, d_chunk_len, B, conv_dim, in_all_dim);
@@ -1386,9 +1390,9 @@ struct LLMGenerator {
                     m->nf4_prefetch(0, w.q_gate_up, stream);
                     m->be->linear_fwd(pf_gdn_o, m->q_dequant_buf[1], pf_tmph, N, H, val_dim, stream);
                 } else {
-                    m->weight_linear_fwd(pf_gdn_o, w.w_out_proj, w.q_out_proj, pf_tmph, N, H, val_dim, stream, &w.fp8_out_proj, max_B * pf_max_T);
+                    m->weight_linear_fwd(pf_gdn_o, w.w_out_proj, w.q_out_proj, pf_tmph, N, H, val_dim, stream, &w.fp8_out_proj, max_B * pf_max_T, true);
                 }
-                if (do_lora) lora_fwd_gen(pf_gdn_o, m->lora[l].A_out, m->lora[l].B_out, pf_tmph, N, H, val_dim, H, 0, stream);
+                if (need_lora_pf(w.fp8_out_proj)) lora_fwd_gen(pf_gdn_o, m->lora[l].A_out, m->lora[l].B_out, pf_tmph, N, H, val_dim, H, 0, stream);
                 launch_llm_add_rmsnorm_fwd(pf_xmid, pf_u, nullptr, pf_x, pf_tmph, w.norm2, N, H, c.rms_norm_eps, stream, c.norm_add_one);
             } else {
                 int fi = layer_full_idx[l];
@@ -1400,9 +1404,9 @@ struct LLMGenerator {
                     m->nf4_prefetch(1, w.q_o, stream);
                     m->be->linear_fwd(pf_u, m->q_dequant_buf[0], pf_qkv, N, qkv_dim, H, stream);
                 } else {
-                    m->weight_linear_fwd(pf_u, w.w_qkv, w.q_qkv, pf_qkv, N, qkv_dim, H, stream, &w.fp8_qkv, max_B * pf_max_T);
+                    m->weight_linear_fwd(pf_u, w.w_qkv, w.q_qkv, pf_qkv, N, qkv_dim, H, stream, &w.fp8_qkv, max_B * pf_max_T, true);
                 }
-                if (do_lora) {
+                if (need_lora_pf(w.fp8_qkv)) {
                     m->lora_qkv_fwd(pf_u, m->lora[l], pf_lora_tmp, pf_qkv, N, H, q_proj_dim, kv_dim, stream);
                 }
                 llm_qkv_prep_fwd_kernel<<<(B * nh * P_len + 7) / 8, 256, 0, stream>>>(
@@ -1449,9 +1453,9 @@ struct LLMGenerator {
                     m->nf4_prefetch(0, w.q_gate_up, stream);
                     m->be->linear_fwd(pf_o, m->q_dequant_buf[1], pf_tmph, N, H, q_dim, stream);
                 } else {
-                    m->weight_linear_fwd(pf_o, w.w_o, w.q_o, pf_tmph, N, H, q_dim, stream, &w.fp8_o, max_B * pf_max_T);
+                    m->weight_linear_fwd(pf_o, w.w_o, w.q_o, pf_tmph, N, H, q_dim, stream, &w.fp8_o, max_B * pf_max_T, true);
                 }
-                if (do_lora) lora_fwd_gen(pf_o, m->lora[l].Ao, m->lora[l].Bo, pf_tmph, N, H, q_dim, H, 0, stream);
+                if (need_lora_pf(w.fp8_o)) lora_fwd_gen(pf_o, m->lora[l].Ao, m->lora[l].Bo, pf_tmph, N, H, q_dim, H, 0, stream);
                 launch_llm_add_rmsnorm_fwd(pf_xmid, pf_u, nullptr, pf_x, pf_tmph, w.norm2, N, H, c.rms_norm_eps, stream, c.norm_add_one);
             }
 
@@ -1460,9 +1464,9 @@ struct LLMGenerator {
                 m->nf4_prefetch(1, w.q_down, stream);
                 m->be->linear_fwd(pf_u, m->q_dequant_buf[0], pf_fpre, N, 2 * F, H, stream);
             } else {
-                m->weight_linear_fwd(pf_u, w.w_gate_up, w.q_gate_up, pf_fpre, N, 2 * F, H, stream, &w.fp8_gate_up, max_B * pf_max_T);
+                m->weight_linear_fwd(pf_u, w.w_gate_up, w.q_gate_up, pf_fpre, N, 2 * F, H, stream, &w.fp8_gate_up, max_B * pf_max_T, true);
             }
-            if (do_lora) {
+            if (need_lora_pf(w.fp8_gate_up)) {
                 m->lora_gu_fwd(pf_u, m->lora[l], pf_lora_tmp, pf_fpre, N, H, F, stream);
             }
             llm_swiglu_fwd_kernel<<<llm_swiglu_grid(N, F), LLM_BLOCK_SIZE, 0, stream>>>(pf_fact, pf_fpre, N, F);
@@ -1471,9 +1475,9 @@ struct LLMGenerator {
                 if (l + 1 < L) m->nf4_prefetch(0, m->layer_first_q(l + 1), stream);
                 m->be->linear_fwd(pf_fact, m->q_dequant_buf[1], pf_tmph, N, H, F, stream);
             } else {
-                m->weight_linear_fwd(pf_fact, w.w_down, w.q_down, pf_tmph, N, H, F, stream, &w.fp8_down, max_B * pf_max_T);
+                m->weight_linear_fwd(pf_fact, w.w_down, w.q_down, pf_tmph, N, H, F, stream, &w.fp8_down, max_B * pf_max_T, true);
             }
-            if (do_lora) lora_fwd_gen(pf_fact, m->lora[l].Ad, m->lora[l].Bd, pf_tmph, N, H, F, H, 0, stream);
+            if (need_lora_pf(w.fp8_down)) lora_fwd_gen(pf_fact, m->lora[l].Ad, m->lora[l].Bd, pf_tmph, N, H, F, H, 0, stream);
             llm_add_tensors_kernel<<<llm_vec8_grid((long)N * H), LLM_BLOCK_SIZE, 0, stream>>>(pf_x, pf_xmid, pf_tmph, (long)N * H);
         }
 
@@ -1498,6 +1502,10 @@ struct LLMGenerator {
         size_t gdn_S_layer_stride = (size_t)max_B * nv * dk * dv;
         size_t gdn_c_layer_stride = (size_t)max_B * conv_dim * 3;
         bool do_lora = m->lora_cfg.enabled() && !m->bypass_lora;
+        bool merged_fp8 = m->is_fp8_lora && m->fp8_lora_merged && !m->bypass_lora && (B <= LLM_FP8_W8A16_MAX_M);
+        auto need_lora_dec = [&](const LLMFP8Weight& fW) -> bool {
+            return do_lora && !(merged_fp8 && fW.data != nullptr);
+        };
         bool async_nf4 = m->is_qlora && (B > LLM_NF4_FUSED_MAX_B);
 
         int S = 1;
@@ -1537,9 +1545,9 @@ struct LLMGenerator {
                     m->be->gemm_ex(false, true, B, val_dim, H, u1, H, m->q_dequant_buf[0], H, dec_z_ptr, in_all_dim, stream, 1.0f, 0.0f);
                     m->be->gemm_ex(false, true, B, 2 * nv, H, u1, H, w.w_in_ba, H, dec_ba_ptr, in_all_dim, stream, 1.0f, 0.0f);
                 } else {
-                    m->weight_linear_fwd(u1, w.w_in_all, w.q_in_qkv, gdn_in_all, B, in_all_dim, H, stream, &w.fp8_in_all, max_B);
+                    m->weight_linear_fwd(u1, w.w_in_all, w.q_in_qkv, gdn_in_all, B, in_all_dim, H, stream, &w.fp8_in_all, max_B, true);
                 }
-                if (do_lora) m->lora_gdn_in_fwd(u1, m->lora[l], pf_lora_tmp, gdn_in_all, B, H, conv_dim, val_dim, in_all_dim, stream);
+                if (need_lora_dec(w.fp8_in_all)) m->lora_gdn_in_fwd(u1, m->lora[l], pf_lora_tmp, gdn_in_all, B, H, conv_dim, val_dim, in_all_dim, stream);
 
                 llm_gdn_conv1d_silu_decode_kernel<<<llm_grid((long)B * conv_dim), LLM_BLOCK_SIZE, 0, stream>>>(
                     gdn_conv_out, conv_layer, gdn_in_all, w.w_conv1d, B, conv_dim, finished_d, in_all_dim);
@@ -1553,9 +1561,9 @@ struct LLMGenerator {
                     m->nf4_prefetch(0, w.q_gate_up, stream);
                     m->be->linear_fwd(gdn_o, m->q_dequant_buf[1], tmp_h, B, H, val_dim, stream);
                 } else {
-                    m->weight_linear_fwd(gdn_o, w.w_out_proj, w.q_out_proj, tmp_h, B, H, val_dim, stream, &w.fp8_out_proj, max_B);
+                    m->weight_linear_fwd(gdn_o, w.w_out_proj, w.q_out_proj, tmp_h, B, H, val_dim, stream, &w.fp8_out_proj, max_B, true);
                 }
-                if (do_lora) lora_fwd_gen(gdn_o, m->lora[l].A_out, m->lora[l].B_out, tmp_h, B, H, val_dim, H, 0, stream);
+                if (need_lora_dec(w.fp8_out_proj)) lora_fwd_gen(gdn_o, m->lora[l].A_out, m->lora[l].B_out, tmp_h, B, H, val_dim, H, 0, stream);
                 launch_llm_add_rmsnorm_fwd(x_mid, u2, nullptr, x_cur, tmp_h, w.norm2, B, H, c.rms_norm_eps, stream, c.norm_add_one);
             } else {
                 int fi = layer_full_idx[l];
@@ -1567,9 +1575,9 @@ struct LLMGenerator {
                     m->nf4_prefetch(1, w.q_o, stream);
                     m->be->linear_fwd(u1, m->q_dequant_buf[0], qkv, B, qkv_dim, H, stream);
                 } else {
-                    m->weight_linear_fwd(u1, w.w_qkv, w.q_qkv, qkv, B, qkv_dim, H, stream, &w.fp8_qkv, max_B);
+                    m->weight_linear_fwd(u1, w.w_qkv, w.q_qkv, qkv, B, qkv_dim, H, stream, &w.fp8_qkv, max_B, true);
                 }
-                if (do_lora) {
+                if (need_lora_dec(w.fp8_qkv)) {
                     m->lora_qkv_fwd(u1, m->lora[l], pf_lora_tmp, qkv, B, H, q_proj_dim, kv_dim, stream);
                 }
                 llm_decode_qkv_append_kernel<<<(B * nh + 7) / 8, 256, 0, stream>>>(
@@ -1605,9 +1613,9 @@ struct LLMGenerator {
                     m->nf4_prefetch(0, w.q_gate_up, stream);
                     m->be->linear_fwd(o_flat, m->q_dequant_buf[1], tmp_h, B, H, q_dim, stream);
                 } else {
-                    m->weight_linear_fwd(o_flat, w.w_o, w.q_o, tmp_h, B, H, q_dim, stream, &w.fp8_o, max_B);
+                    m->weight_linear_fwd(o_flat, w.w_o, w.q_o, tmp_h, B, H, q_dim, stream, &w.fp8_o, max_B, true);
                 }
-                if (do_lora) lora_fwd_gen(o_flat, m->lora[l].Ao, m->lora[l].Bo, tmp_h, B, H, q_dim, H, 0, stream);
+                if (need_lora_dec(w.fp8_o)) lora_fwd_gen(o_flat, m->lora[l].Ao, m->lora[l].Bo, tmp_h, B, H, q_dim, H, 0, stream);
                 launch_llm_add_rmsnorm_fwd(x_mid, u2, nullptr, x_cur, tmp_h, w.norm2, B, H, c.rms_norm_eps, stream, c.norm_add_one);
             }
 
@@ -1616,9 +1624,9 @@ struct LLMGenerator {
                 m->nf4_prefetch(1, w.q_down, stream);
                 m->be->linear_fwd(u2, m->q_dequant_buf[0], ffn_pre, B, 2 * F, H, stream);
             } else {
-                m->weight_linear_fwd(u2, w.w_gate_up, w.q_gate_up, ffn_pre, B, 2 * F, H, stream, &w.fp8_gate_up, max_B);
+                m->weight_linear_fwd(u2, w.w_gate_up, w.q_gate_up, ffn_pre, B, 2 * F, H, stream, &w.fp8_gate_up, max_B, true);
             }
-            if (do_lora) {
+            if (need_lora_dec(w.fp8_gate_up)) {
                 m->lora_gu_fwd(u2, m->lora[l], pf_lora_tmp, ffn_pre, B, H, F, stream);
             }
             llm_swiglu_fwd_kernel<<<llm_swiglu_grid(B, F), LLM_BLOCK_SIZE, 0, stream>>>(ffn_act, ffn_pre, B, F);
@@ -1627,9 +1635,9 @@ struct LLMGenerator {
                 if (l + 1 < L) m->nf4_prefetch(0, m->layer_first_q(l + 1), stream);
                 m->be->linear_fwd(ffn_act, m->q_dequant_buf[1], tmp_h, B, H, F, stream);
             } else {
-                m->weight_linear_fwd(ffn_act, w.w_down, w.q_down, tmp_h, B, H, F, stream, &w.fp8_down, max_B);
+                m->weight_linear_fwd(ffn_act, w.w_down, w.q_down, tmp_h, B, H, F, stream, &w.fp8_down, max_B, true);
             }
-            if (do_lora) lora_fwd_gen(ffn_act, m->lora[l].Ad, m->lora[l].Bd, tmp_h, B, H, F, H, 0, stream);
+            if (need_lora_dec(w.fp8_down)) lora_fwd_gen(ffn_act, m->lora[l].Ad, m->lora[l].Bd, tmp_h, B, H, F, H, 0, stream);
             llm_add_tensors_kernel<<<llm_vec8_grid((long)B * H), LLM_BLOCK_SIZE, 0, stream>>>(x_cur, x_mid, tmp_h, (long)B * H);
         }
 
@@ -1656,6 +1664,10 @@ struct LLMGenerator {
         size_t gdn_S_slot_stride = (size_t)nv * dk * dv;
         size_t gdn_c_slot_stride = (size_t)conv_dim * 3;
         bool do_lora = m->lora_cfg.enabled() && !m->bypass_lora;
+        bool merged_fp8 = m->is_fp8_lora && m->fp8_lora_merged && !m->bypass_lora && (N_tot <= LLM_FP8_W8A16_MAX_M);
+        auto need_lora_rag = [&](const LLMFP8Weight& fW) -> bool {
+            return do_lora && !(merged_fp8 && fW.data != nullptr);
+        };
         bool async_nf4 = m->is_qlora && (N_tot > LLM_NF4_FUSED_MAX_B);
 
         LLM_CUDA_CHECK(cudaMemcpyAsync(d_prompt, h_toks, (size_t)N_tot * sizeof(int), cudaMemcpyHostToDevice, stream));
@@ -1706,9 +1718,9 @@ struct LLMGenerator {
                     m->be->gemm_ex(false, true, N_tot, val_dim, H, pf_u, H, m->q_dequant_buf[0], H, pf_z_ptr, in_all_dim, stream, 1.0f, 0.0f);
                     m->be->gemm_ex(false, true, N_tot, 2 * nv, H, pf_u, H, w.w_in_ba, H, pf_ba_ptr, in_all_dim, stream, 1.0f, 0.0f);
                 } else {
-                    m->weight_linear_fwd(pf_u, w.w_in_all, w.q_in_qkv, pf_gdn_in_all, N_tot, in_all_dim, H, stream, &w.fp8_in_all, max_B * pf_max_T);
+                    m->weight_linear_fwd(pf_u, w.w_in_all, w.q_in_qkv, pf_gdn_in_all, N_tot, in_all_dim, H, stream, &w.fp8_in_all, max_B * pf_max_T, true);
                 }
-                if (do_lora) m->lora_gdn_in_fwd(pf_u, m->lora[l], pf_lora_tmp, pf_gdn_in_all, N_tot, H, conv_dim, val_dim, in_all_dim, stream);
+                if (need_lora_rag(w.fp8_in_all)) m->lora_gdn_in_fwd(pf_u, m->lora[l], pf_lora_tmp, pf_gdn_in_all, N_tot, H, conv_dim, val_dim, in_all_dim, stream);
 
                 llm_gdn_conv1d_silu_varlen_append_kernel<<<llm_grid((long)B * conv_dim), LLM_BLOCK_SIZE, 0, stream>>>(
                     pf_gdn_conv_out, conv_layer, pf_gdn_in_all, w.w_conv1d, d_slot_off, d_chunk_len, B, conv_dim, in_all_dim);
@@ -1736,9 +1748,9 @@ struct LLMGenerator {
                     m->nf4_prefetch(0, w.q_gate_up, stream);
                     m->be->linear_fwd(pf_gdn_o, m->q_dequant_buf[1], pf_tmph, N_tot, H, val_dim, stream);
                 } else {
-                    m->weight_linear_fwd(pf_gdn_o, w.w_out_proj, w.q_out_proj, pf_tmph, N_tot, H, val_dim, stream, &w.fp8_out_proj, max_B * pf_max_T);
+                    m->weight_linear_fwd(pf_gdn_o, w.w_out_proj, w.q_out_proj, pf_tmph, N_tot, H, val_dim, stream, &w.fp8_out_proj, max_B * pf_max_T, true);
                 }
-                if (do_lora) lora_fwd_gen(pf_gdn_o, m->lora[l].A_out, m->lora[l].B_out, pf_tmph, N_tot, H, val_dim, H, 0, stream);
+                if (need_lora_rag(w.fp8_out_proj)) lora_fwd_gen(pf_gdn_o, m->lora[l].A_out, m->lora[l].B_out, pf_tmph, N_tot, H, val_dim, H, 0, stream);
                 launch_llm_add_rmsnorm_fwd(pf_xmid, pf_u, nullptr, pf_x, pf_tmph, w.norm2, N_tot, H, c.rms_norm_eps, stream, c.norm_add_one);
             } else {
                 int fi = layer_full_idx[l];
@@ -1752,9 +1764,9 @@ struct LLMGenerator {
                     m->nf4_prefetch(1, w.q_o, stream);
                     m->be->linear_fwd(pf_u, m->q_dequant_buf[0], pf_qkv, N_tot, qkv_dim, H, stream);
                 } else {
-                    m->weight_linear_fwd(pf_u, w.w_qkv, w.q_qkv, pf_qkv, N_tot, qkv_dim, H, stream, &w.fp8_qkv, max_B * pf_max_T);
+                    m->weight_linear_fwd(pf_u, w.w_qkv, w.q_qkv, pf_qkv, N_tot, qkv_dim, H, stream, &w.fp8_qkv, max_B * pf_max_T, true);
                 }
-                if (do_lora) {
+                if (need_lora_rag(w.fp8_qkv)) {
                     m->lora_qkv_fwd(pf_u, m->lora[l], pf_lora_tmp, pf_qkv, N_tot, H, q_proj_dim, kv_dim, stream);
                 }
                 llm_qkv_prep_varlen_append_kernel<<<(N_tot * nh + 7) / 8, 256, 0, stream>>>(
@@ -1782,9 +1794,9 @@ struct LLMGenerator {
                     m->nf4_prefetch(0, w.q_gate_up, stream);
                     m->be->linear_fwd(pf_o, m->q_dequant_buf[1], pf_tmph, N_tot, H, q_dim, stream);
                 } else {
-                    m->weight_linear_fwd(pf_o, w.w_o, w.q_o, pf_tmph, N_tot, H, q_dim, stream, &w.fp8_o, max_B * pf_max_T);
+                    m->weight_linear_fwd(pf_o, w.w_o, w.q_o, pf_tmph, N_tot, H, q_dim, stream, &w.fp8_o, max_B * pf_max_T, true);
                 }
-                if (do_lora) lora_fwd_gen(pf_o, m->lora[l].Ao, m->lora[l].Bo, pf_tmph, N_tot, H, q_dim, H, 0, stream);
+                if (need_lora_rag(w.fp8_o)) lora_fwd_gen(pf_o, m->lora[l].Ao, m->lora[l].Bo, pf_tmph, N_tot, H, q_dim, H, 0, stream);
                 launch_llm_add_rmsnorm_fwd(pf_xmid, pf_u, nullptr, pf_x, pf_tmph, w.norm2, N_tot, H, c.rms_norm_eps, stream, c.norm_add_one);
             }
 
@@ -1793,9 +1805,9 @@ struct LLMGenerator {
                 m->nf4_prefetch(1, w.q_down, stream);
                 m->be->linear_fwd(pf_u, m->q_dequant_buf[0], pf_fpre, N_tot, 2 * F, H, stream);
             } else {
-                m->weight_linear_fwd(pf_u, w.w_gate_up, w.q_gate_up, pf_fpre, N_tot, 2 * F, H, stream, &w.fp8_gate_up, max_B * pf_max_T);
+                m->weight_linear_fwd(pf_u, w.w_gate_up, w.q_gate_up, pf_fpre, N_tot, 2 * F, H, stream, &w.fp8_gate_up, max_B * pf_max_T, true);
             }
-            if (do_lora) {
+            if (need_lora_rag(w.fp8_gate_up)) {
                 m->lora_gu_fwd(pf_u, m->lora[l], pf_lora_tmp, pf_fpre, N_tot, H, F, stream);
             }
             llm_swiglu_fwd_kernel<<<llm_swiglu_grid(N_tot, F), LLM_BLOCK_SIZE, 0, stream>>>(pf_fact, pf_fpre, N_tot, F);
@@ -1804,9 +1816,9 @@ struct LLMGenerator {
                 if (l + 1 < L) m->nf4_prefetch(0, m->layer_first_q(l + 1), stream);
                 m->be->linear_fwd(pf_fact, m->q_dequant_buf[1], pf_tmph, N_tot, H, F, stream);
             } else {
-                m->weight_linear_fwd(pf_fact, w.w_down, w.q_down, pf_tmph, N_tot, H, F, stream, &w.fp8_down, max_B * pf_max_T);
+                m->weight_linear_fwd(pf_fact, w.w_down, w.q_down, pf_tmph, N_tot, H, F, stream, &w.fp8_down, max_B * pf_max_T, true);
             }
-            if (do_lora) lora_fwd_gen(pf_fact, m->lora[l].Ad, m->lora[l].Bd, pf_tmph, N_tot, H, F, H, 0, stream);
+            if (need_lora_rag(w.fp8_down)) lora_fwd_gen(pf_fact, m->lora[l].Ad, m->lora[l].Bd, pf_tmph, N_tot, H, F, H, 0, stream);
             llm_add_tensors_kernel<<<llm_vec8_grid((long)N_tot * H), LLM_BLOCK_SIZE, 0, stream>>>(pf_x, pf_xmid, pf_tmph, (long)N_tot * H);
         }
 
@@ -2041,12 +2053,14 @@ struct LLMGenerator {
 
         // Capture/reuse full-layer Multi-Turn CUDA Graph (all L layers + LM head + advance + sample)
         bool do_lora = m->lora_cfg.enabled() && !m->bypass_lora;
+        bool merged_fp8 = m->is_fp8_lora && m->fp8_lora_merged && !m->bypass_lora;
         bool has_ss = (sseeds_ptr != nullptr);
         bool can_graph = use_decode_graph && (max_turn_tokens > 1);
         if (can_graph) {
             bool need_capture = (mt_decode_graph == nullptr) || mt_g_B != B || mt_g_max_turn != max_turn_tokens
                 || mt_g_top_k != top_k || mt_g_eos != eos_token_id || mt_g_temp != temperature
-                || mt_g_top_p != top_p || mt_g_do_lora != do_lora || mt_g_has_slot_seeds != has_ss;
+                || mt_g_top_p != top_p || mt_g_do_lora != do_lora || mt_g_has_slot_seeds != has_ss
+                || mt_g_merged_fp8 != merged_fp8;
             if (need_capture) {
                 if (mt_decode_graph) { cudaGraphExecDestroy(mt_decode_graph); mt_decode_graph = nullptr; }
                 warmup_fp8_decode_plans(B);
@@ -2064,6 +2078,7 @@ struct LLMGenerator {
                 LLM_CUDA_CHECK(cudaGraphDestroy(g));
                 mt_g_B = B; mt_g_max_turn = max_turn_tokens; mt_g_top_k = top_k; mt_g_eos = eos_token_id;
                 mt_g_temp = temperature; mt_g_top_p = top_p; mt_g_do_lora = do_lora; mt_g_has_slot_seeds = has_ss;
+                mt_g_merged_fp8 = merged_fp8;
             }
         }
 
@@ -2152,13 +2167,15 @@ struct LLMGenerator {
 
         // Ensure cached CUDA Graph matches current decode signature (reused across all GRPO steps & eval batches!)
         bool do_lora = m->lora_cfg.enabled() && !m->bypass_lora;
+        bool merged_fp8 = m->is_fp8_lora && m->fp8_lora_merged && !m->bypass_lora;
         bool has_ps = (pstarts_ptr != nullptr);
         bool has_lp = (lp_ptr != nullptr);
         bool can_graph = use_decode_graph && (max_new > 1);
         if (can_graph) {
             bool need_capture = (decode_graph == nullptr) || g_B != B || g_max_new != max_new
                 || g_top_k != top_k || g_eos != eos_token_id || g_temp != temperature
-                || g_top_p != top_p || g_has_pstarts != has_ps || g_has_lp != has_lp || g_do_lora != do_lora;
+                || g_top_p != top_p || g_has_pstarts != has_ps || g_has_lp != has_lp || g_do_lora != do_lora
+                || g_merged_fp8 != merged_fp8;
             if (need_capture) {
                 if (decode_graph) { cudaGraphExecDestroy(decode_graph); decode_graph = nullptr; }
                 warmup_fp8_decode_plans(B);
@@ -2176,7 +2193,7 @@ struct LLMGenerator {
                 LLM_CUDA_CHECK(cudaGraphDestroy(g));
                 g_B = B; g_max_new = max_new; g_top_k = top_k; g_eos = eos_token_id;
                 g_temp = temperature; g_top_p = top_p; g_has_pstarts = has_ps;
-                g_has_lp = has_lp; g_do_lora = do_lora;
+                g_has_lp = has_lp; g_do_lora = do_lora; g_merged_fp8 = merged_fp8;
             }
         }
 

@@ -841,6 +841,10 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
         printf("[MT-GRPO] Resumed from %s at step=%d/%d (opt_step=%d, cursor=%d)\n",
             resume_path, start_step, tc.total_steps, opt.step_count, t_cursor);
     }
+    if (m.is_fp8_lora && lc.enabled()) {
+        m.sync_fp8_merged_lora(grpo_stream);
+        LLM_CUDA_CHECK(cudaStreamSynchronize(grpo_stream));
+    }
 
     // Host staging buffers for FFD-packed training sequences (sized for full rounded microbatch padding!)
     size_t max_packed_toks = (size_t)max_mb * N_mb;
@@ -1254,6 +1258,10 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
                 LLM_CUDA_CHECK(cudaMemcpyAsync(h_metrics, d_metrics, 3 * sizeof(float), cudaMemcpyDeviceToHost, grpo_stream));
                 LLM_CUDA_CHECK(cudaStreamSynchronize(grpo_stream));
             }
+            if (m.is_fp8_lora && lc.enabled()) {
+                m.sync_fp8_merged_lora(grpo_stream);
+                LLM_CUDA_CHECK(cudaStreamSynchronize(grpo_stream));
+            }
         }
         double t_tr = llm_wall_time() - t_tr0;
         total_train_s += t_tr;
@@ -1448,6 +1456,10 @@ static void run_eval_dungeon(const char* model_path, const char* levels_path,
         size_t max_dim = (size_t)(2 * cfg.intermediate_size > cfg.qkv_dim() ? 2 * cfg.intermediate_size : cfg.qkv_dim());
         size_t pf_pad = (size_t)(((K_ro * pf_chunk_T + 15) / 16) * 16);
         m.init_fp8_weights(false, pf_pad * max_dim);
+        if (m.is_fp8_lora && m.lora_cfg.enabled()) {
+            m.sync_fp8_merged_lora(0);
+            LLM_CUDA_CHECK(cudaDeviceSynchronize());
+        }
     }
 
     LLMGenerator gen;

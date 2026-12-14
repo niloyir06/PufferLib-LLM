@@ -694,6 +694,10 @@ static void run_grpo(const char* model_path, const char* prompts_path, const cha
         printf("[GRPO] Resumed from %s at step=%d/%d (opt_step=%d, cursor=%d)\n",
             resume_path, start_step, tc.total_steps, opt.step_count, p_cursor);
     }
+    if (m.is_fp8_lora && lc.enabled()) {
+        m.sync_fp8_merged_lora(grpo_stream);
+        LLM_CUDA_CHECK(cudaStreamSynchronize(grpo_stream));
+    }
 
     double total_rollout_s = 0.0, total_train_s = 0.0;
     double t_start = llm_wall_time();
@@ -959,6 +963,10 @@ static void run_grpo(const char* model_path, const char* prompts_path, const cha
             gnorm = opt.step(cur_lr, cur_mlr, tc.beta1, tc.beta2, tc.eps,
                 tc.weight_decay, tc.max_grad_norm, tc.muon_momentum, grpo_stream);
             LLM_CUDA_CHECK(cudaMemcpyAsync(h_metrics, d_metrics, 3 * sizeof(float), cudaMemcpyDeviceToHost, grpo_stream));
+            LLM_CUDA_CHECK(cudaStreamSynchronize(grpo_stream));
+        }
+        if (m.is_fp8_lora && lc.enabled()) {
+            m.sync_fp8_merged_lora(grpo_stream);
             LLM_CUDA_CHECK(cudaStreamSynchronize(grpo_stream));
         }
         double t_tr = llm_wall_time() - t_tr0;

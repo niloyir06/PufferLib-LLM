@@ -1278,6 +1278,231 @@ static void cmd_dungeon_golden(const char* in_bin, const char* out_bin) {
     fclose(out);
 }
 
+// Verify Milestone 1: Merged LoRA -> Block-128 FP8 rollout weights parity (hybrid GDN + Full-Attn + SwiGLU)
+static void cmd_merged_fp8_lora_test() {
+    LLMBackend be;
+    be.init("auto", 0, false);
+
+    LLMModelConfig cfg{};
+    cfg.vocab_size = 512;
+    cfg.hidden_size = 256;
+    cfg.intermediate_size = 512;
+    cfg.num_layers = 2; // Layer 0 = DeltaNet linear, Layer 1 = Full-Attention (Qwen3.5 hybrid!)
+    cfg.num_heads = 4;
+    cfg.num_kv_heads = 2;
+    cfg.head_dim = 64;
+    cfg.max_seq_len = 256;
+    cfg.rms_norm_eps = 1e-6f;
+    cfg.rope_theta = 10000.0f;
+    cfg.tie_word_embeddings = 1;
+    cfg.has_qk_norm = 1;
+    cfg.has_attn_gate = 1;
+    cfg.norm_add_one = 1;
+    cfg.full_attn_interval = 2;
+    cfg.lin_num_k_heads = 2;
+    cfg.lin_num_v_heads = 4;
+    cfg.lin_head_k_dim = 64;
+    cfg.lin_head_v_dim = 64;
+    cfg.lin_conv_k = 4;
+
+    LLMLoRAConfig lc{};
+    lc.rank = 16;
+    lc.alpha = 32.0f;
+
+    LLMModel m;
+    m.init_params(cfg, &be, false);
+    // Fill base weights with deterministic pseudo-random BF16 values
+    {
+        size_t n_base = m.param_alloc.total_bytes / sizeof(llm_t);
+        std::vector<llm_t> hb(n_base);
+        uint64_t rng = 0x123456789ABCDEFULL;
+        for (size_t i = 0; i < n_base; i++) {
+            rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+            float v = (((float)(int)((rng >> 33) & 0xFFFF) / 32768.0f) - 1.0f) * 0.08f;
+            hb[i] = llm_from_f32(v);
+        }
+        LLM_CUDA_CHECK(cudaMemcpy(m.param_alloc.base, hb.data(), m.param_alloc.total_bytes, cudaMemcpyHostToDevice));
+        // Set positive norms & finite GDN A_log
+        std::vector<llm_t> ones_h(cfg.hidden_size, llm_from_f32(0.1f));
+        std::vector<llm_t> ones_d(cfg.head_dim, llm_from_f32(0.1f));
+        std::vector<llm_t> ones_dv(cfg.lin_head_v_dim, llm_from_f32(1.0f));
+        std::vector<float> alog(cfg.lin_num_v_heads, -1.0f);
+        std::vector<float> dtb(cfg.lin_num_v_heads, 0.0f);
+        LLM_CUDA_CHECK(cudaMemcpy(m.final_norm, ones_h.data(), ones_h.size() * sizeof(llm_t), cudaMemcpyHostToDevice));
+        for (int l = 0; l < cfg.num_layers; l++) {
+            LLM_CUDA_CHECK(cudaMemcpy(m.layers[l].norm1, ones_h.data(), ones_h.size() * sizeof(llm_t), cudaMemcpyHostToDevice));
+            LLM_CUDA_CHECK(cudaMemcpy(m.layers[l].norm2, ones_h.data(), ones_h.size() * sizeof(llm_t), cudaMemcpyHostToDevice));
+            if (cfg.is_linear_layer(l)) {
+                LLM_CUDA_CHECK(cudaMemcpy(m.layers[l].gdn_A_log, alog.data(), alog.size() * sizeof(float), cudaMemcpyHostToDevice));
+                LLM_CUDA_CHECK(cudaMemcpy(m.layers[l].gdn_dt_bias, dtb.data(), dtb.size() * sizeof(float), cudaMemcpyHostToDevice));
+                LLM_CUDA_CHECK(cudaMemcpy(m.layers[l].gdn_norm, ones_dv.data(), ones_dv.size() * sizeof(llm_t), cudaMemcpyHostToDevice));
+            } else {
+                LLM_CUDA_CHECK(cudaMemcpy(m.layers[l].q_norm, ones_d.data(), ones_d.size() * sizeof(llm_t), cudaMemcpyHostToDevice));
+                LLM_CUDA_CHECK(cudaMemcpy(m.layers[l].k_norm, ones_d.data(), ones_d.size() * sizeof(llm_t), cudaMemcpyHostToDevice));
+            }
+        }
+    }
+    m.init_lora(lc, 999ULL);
+    // Fill ALL LoRA A & B matrices with realistic non-zero values (~15% of base weight norm)
+    {
+        size_t n_lo = m.lora_param_alloc.total_bytes / sizeof(llm_t);
+        std::vector<llm_t> hl(n_lo);
+        uint64_t rng = 0xCAFEBABE1337ULL;
+        for (size_t i = 0; i < n_lo; i++) {
+            rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+            float v = (((float)(int)((rng >> 33) & 0xFFFF) / 32768.0f) - 1.0f) * 0.03f;
+            hl[i] = llm_from_f32(v);
+        }
+        LLM_CUDA_CHECK(cudaMemcpy(m.lora_param_alloc.base, hl.data(), m.lora_param_alloc.total_bytes, cudaMemcpyHostToDevice));
+    }
+    m.init_train(1, 128, 64, false, false, false, -1);
+
+    LLMGenerator gen;
+    gen.init(&m, 64, 128, 64, false);
+
+    auto read_logits_f32 = [&](int B) {
+        size_t n = (size_t)B * cfg.vocab_size;
+        std::vector<llm_t> raw(n);
+        LLM_CUDA_CHECK(cudaMemcpy(raw.data(), gen.logits, n * sizeof(llm_t), cudaMemcpyDeviceToHost));
+        std::vector<float> out(n);
+        for (size_t i = 0; i < n; i++) out[i] = llm_to_f32(raw[i]);
+        return out;
+    };
+    auto vec_cos = [](const std::vector<float>& a, const std::vector<float>& b) {
+        double dot = 0, na = 0, nb = 0, md = 0;
+        for (size_t i = 0; i < a.size(); i++) {
+            dot += (double)a[i] * b[i];
+            na += (double)a[i] * a[i];
+            nb += (double)b[i] * b[i];
+            double d = fabs((double)a[i] - b[i]);
+            if (d > md) md = d;
+        }
+        return std::make_pair(dot / (sqrt(na * nb) + 1e-12), md);
+    };
+
+    // 1. Capture EXACT BF16 + LoRA reference logits for decode at B=1, 16, 64
+    int test_Bs[3] = {1, 16, 64};
+    std::vector<std::vector<float>> ref_bf16(3), ref_fp8_unmerged(3), got_fp8_merged(3);
+    int* d_tok = nullptr;
+    LLM_CUDA_CHECK(cudaMalloc(&d_tok, 64 * sizeof(int)));
+    std::vector<int> h_tok(64);
+    for (int i = 0; i < 64; i++) h_tok[i] = (i * 17 + 3) % cfg.vocab_size;
+    LLM_CUDA_CHECK(cudaMemcpy(d_tok, h_tok.data(), 64 * sizeof(int), cudaMemcpyHostToDevice));
+
+    // Also capture training layers_forward (active LoRA + bypass_lora ref) before FP8 merge
+    int* d_tr_tok = nullptr;
+    LLM_CUDA_CHECK(cudaMalloc(&d_tr_tok, 128 * sizeof(int)));
+    std::vector<int> h_tr_tok(128);
+    for (int i = 0; i < 128; i++) h_tr_tok[i] = (i * 31 + 7) % cfg.vocab_size;
+    LLM_CUDA_CHECK(cudaMemcpy(d_tr_tok, h_tr_tok.data(), 128 * sizeof(int), cudaMemcpyHostToDevice));
+
+    auto run_train_hfinal = [&](bool bypass) {
+        m.bypass_lora = bypass;
+        m.layers_forward(d_tr_tok, 1, 128, 0, nullptr, nullptr);
+        LLM_CUDA_CHECK(cudaDeviceSynchronize());
+        size_t n = 128 * (size_t)cfg.hidden_size;
+        std::vector<llm_t> raw(n);
+        LLM_CUDA_CHECK(cudaMemcpy(raw.data(), m.h_final, n * sizeof(llm_t), cudaMemcpyDeviceToHost));
+        std::vector<float> out(n);
+        for (size_t i = 0; i < n; i++) out[i] = llm_to_f32(raw[i]);
+        m.bypass_lora = false;
+        return out;
+    };
+    auto tr_lora_ref = run_train_hfinal(false);
+    auto tr_base_ref = run_train_hfinal(true);
+    // Verify LoRA actually changes outputs significantly!
+    auto tr_diff = vec_cos(tr_lora_ref, tr_base_ref);
+    LLM_CHECK(tr_diff.second > 0.05, "Synthetic LoRA had negligible effect in test!");
+
+    for (int bi = 0; bi < 3; bi++) {
+        int B = test_Bs[bi];
+        gen.zero_all_gdn_state(0);
+        gen.decode_step(d_tok, B, 0, 0);
+        LLM_CUDA_CHECK(cudaDeviceSynchronize());
+        ref_bf16[bi] = read_logits_f32(B);
+    }
+
+    // 2. Unmerged FP8 + separate LoRA
+    m.init_fp8_weights(false);
+    for (int bi = 0; bi < 3; bi++) {
+        int B = test_Bs[bi];
+        gen.zero_all_gdn_state(0);
+        gen.decode_step(d_tok, B, 0, 0);
+        LLM_CUDA_CHECK(cudaDeviceSynchronize());
+        ref_fp8_unmerged[bi] = read_logits_f32(B);
+    }
+
+    // 3. Merged FP8 (LoRA folded into Block-128 FP8, zero LoRA kernels in decode!)
+    m.sync_fp8_merged_lora(0);
+    LLM_CUDA_CHECK(cudaDeviceSynchronize());
+    LLM_CHECK(m.fp8_lora_merged, "fp8_lora_merged should be true");
+    for (int bi = 0; bi < 3; bi++) {
+        int B = test_Bs[bi];
+        gen.zero_all_gdn_state(0);
+        gen.decode_step(d_tok, B, 0, 0);
+        LLM_CUDA_CHECK(cudaDeviceSynchronize());
+        got_fp8_merged[bi] = read_logits_f32(B);
+        auto c_bf16 = vec_cos(ref_bf16[bi], got_fp8_merged[bi]);
+        auto c_unm  = vec_cos(ref_fp8_unmerged[bi], got_fp8_merged[bi]);
+        auto c_bu   = vec_cos(ref_bf16[bi], ref_fp8_unmerged[bi]);
+        printf("  [M1 decode B=%2d] bf16_vs_unmFP8=%.6f | bf16_vs_mrgFP8=%.6f max=%.4f | unm_vs_mrg=%.6f\n",
+            B, c_bu.first, c_bf16.first, c_bf16.second, c_unm.first);
+        // Merged FP8 quantizes (W_base + sc*B@A) directly, so its distance from exact BF16 matches unmerged FP8's!
+        LLM_CHECK(c_bf16.first > 0.993 && fabs(c_bf16.first - c_bu.first) < 0.003,
+            "Merged FP8 LoRA decode diverged vs exact BF16!");
+    }
+
+    // 4. Verify training layers_forward (active LoRA AND bypass_lora ref) is BIT-EXACT (max_diff == 0)!
+    auto tr_lora_got = run_train_hfinal(false);
+    auto tr_base_got = run_train_hfinal(true);
+    auto d_lo = vec_cos(tr_lora_ref, tr_lora_got);
+    auto d_bs = vec_cos(tr_base_ref, tr_base_got);
+    printf("  [M1 train isolation] lora max_diff=%.2e | ref(bypass) max_diff=%.2e (lora_vs_base=%.3f)\n",
+        d_lo.second, d_bs.second, tr_diff.second);
+    LLM_CHECK(d_lo.second == 0.0 && d_bs.second == 0.0, "Merged FP8 leaked into training/ref layers_forward!");
+
+    // 5. Verify prefill_append_ragged at N_tot=192 (>128) still applies LoRA cleanly (cos==1.0 vs BF16!)
+    {
+        int B = 12, cl = 16; // N_tot = 192 > LLM_FP8_W8A16_MAX_M (128)
+        int N_tot = B * cl;
+        std::vector<int> ht(N_tot), hts(N_tot), hp(N_tot), hsp(B, 0), hoff(B), hcl(B, cl);
+        for (int b = 0; b < B; b++) {
+            hoff[b] = b * cl;
+            for (int t = 0; t < cl; t++) {
+                ht[b * cl + t] = (b * 23 + t * 7 + 1) % cfg.vocab_size;
+                hts[b * cl + t] = b;
+                hp[b * cl + t] = t;
+            }
+        }
+        m.fp8_lora_merged = false;
+        gen.zero_all_gdn_state(0);
+        gen.prefill_append_ragged(ht.data(), hts.data(), hp.data(), hsp.data(), hoff.data(), hcl.data(), B, N_tot, cl, 0, 0);
+        LLM_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<llm_t> raw_a((size_t)B * cfg.hidden_size);
+        LLM_CUDA_CHECK(cudaMemcpy(raw_a.data(), gen.tmp_h, raw_a.size() * sizeof(llm_t), cudaMemcpyDeviceToHost));
+
+        m.fp8_lora_merged = true;
+        gen.zero_all_gdn_state(0);
+        gen.prefill_append_ragged(ht.data(), hts.data(), hp.data(), hsp.data(), hoff.data(), hcl.data(), B, N_tot, cl, 0, 0);
+        LLM_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<llm_t> raw_b((size_t)B * cfg.hidden_size);
+        LLM_CUDA_CHECK(cudaMemcpy(raw_b.data(), gen.tmp_h, raw_b.size() * sizeof(llm_t), cudaMemcpyDeviceToHost));
+
+        std::vector<float> fa(raw_a.size()), fb(raw_b.size());
+        for (size_t i = 0; i < raw_a.size(); i++) { fa[i] = llm_to_f32(raw_a[i]); fb[i] = llm_to_f32(raw_b[i]); }
+        auto dp = vec_cos(fa, fb);
+        printf("  [M1 prefill N_tot=192>128] max_diff=%.2e cos=%.7f\n", dp.second, dp.first);
+        LLM_CHECK(dp.second == 0.0, "Prefill N_tot>128 dropped LoRA when fp8_lora_merged=true!");
+    }
+
+    cudaFree(d_tok);
+    cudaFree(d_tr_tok);
+    gen.free_all();
+    m.free_all();
+    be.destroy();
+    printf("[PASS] merged_fp8_lora_parity\n");
+}
+
 int main(int argc, char** argv) {
     LLM_CHECK(argc >= 2, "usage: test_llm_components lora_parity|grpo_parity|optim_test|gen_leftpad|gsm8k_verifier ...");
     if (strcmp(argv[1], "lora_parity") == 0) {
@@ -1301,6 +1526,8 @@ int main(int argc, char** argv) {
         cmd_nf4_kernel_test();
     } else if (strcmp(argv[1], "fp8_test") == 0) {
         cmd_fp8_test();
+    } else if (strcmp(argv[1], "merged_fp8_lora_parity") == 0) {
+        cmd_merged_fp8_lora_test();
     } else if (strcmp(argv[1], "speedup_parity") == 0) {
         cmd_speedup_parity_test();
     } else if (strcmp(argv[1], "mt_gen_parity") == 0) {

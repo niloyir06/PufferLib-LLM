@@ -150,6 +150,9 @@ struct LLMModel {
     bool is_qlora = false;
     bool use_fp8 = false;
     bool is_fp8_lora = false;
+    bool fp8_lora_merged = false; // True when fp8_* hold quantize_blk128(W_base + scale*B@A) for zero-LoRA rollout!
+    llm_t* fp8_merge_scratch = nullptr;
+    size_t fp8_merge_scratch_elems = 0;
     LLMFP8Context fp8_ctx;
     llm_t* q_dequant_buf[2] = {nullptr, nullptr}; // Double-buffered BF16/FP32 dequant scratch in QLoRA mode
     size_t q_dequant_elems = 0;
@@ -369,12 +372,15 @@ struct LLMModel {
     }
 
     // Unified linear forward/backward dispatch: BF16/FP32 cuBLAS, Block-128 W8A16 FP8-LoRA, dynamic FP8, or 4-bit NF4
+    // When `fp8_lora_merged` is true, merged FP8 weights are ONLY used when `allow_merged_fp8 && !bypass_lora`
+    // (i.e. inside LLMGenerator rollouts), guaranteeing exact unmerged BF16 for training & ref_logp!
     void weight_linear_fwd(const llm_t* X, const llm_t* W, const LLMNF4Weight& qW, llm_t* Y,
             int M, int Out, int In, cudaStream_t stream,
-            const LLMFP8Weight* fW = nullptr, int y_row_cap = 0) const {
+            const LLMFP8Weight* fW = nullptr, int y_row_cap = 0, bool allow_merged_fp8 = false) const {
         (void)y_row_cap;
         if (!is_qlora) {
-            if (is_fp8_lora && fW && fW->data) {
+            bool use_blk_fp8 = is_fp8_lora && fW && fW->data && (!fp8_lora_merged || (allow_merged_fp8 && !bypass_lora));
+            if (use_blk_fp8) {
                 fp8_ctx.linear_w8a16(be, X, *fW, W, Y, M, Out, In, stream);
             } else if (use_fp8) {
                 fp8_ctx.linear_fwd_fp8(be, X, W, Y, M, Out, In, stream);
@@ -459,6 +465,104 @@ struct LLMModel {
             LLM_CUDA_CHECK(cudaDeviceSynchronize());
         }
         is_fp8_lora = true;
+        fp8_lora_merged = false;
+    }
+
+    // Merge current LoRA adapters into the Block-128 FP8 rollout weight cache ONCE per GRPO step (~25 ms on 4B!).
+    // Base BF16 weights (`layers[l].w_*`) stay untouched so training gradients & `bypass_lora` ref_logp remain 100% exact.
+    void sync_fp8_merged_lora(cudaStream_t stream = 0) {
+        if (!is_fp8_lora || !lora_cfg.enabled() || !lora || is_qlora) {
+            fp8_lora_merged = false;
+            return;
+        }
+        int L = cfg.num_layers, H = cfg.hidden_size, F = cfg.intermediate_size;
+        int q_dim = cfg.q_dim(), q_proj_dim = cfg.q_proj_dim(), kv_dim = cfg.kv_dim(), qkv_dim = cfg.qkv_dim();
+        int conv_dim = cfg.lin_conv_dim(), val_dim = cfg.lin_val_dim(), in_all_dim = cfg.lin_in_all_dim();
+        int r = lora_cfg.rank;
+        float sc = lora_cfg.scale();
+
+        size_t need = (size_t)2 * F * H;
+        if ((size_t)H * F > need) need = (size_t)H * F;
+        if ((size_t)qkv_dim * H > need) need = (size_t)qkv_dim * H;
+        if ((size_t)H * q_dim > need) need = (size_t)H * q_dim;
+        if (cfg.has_linear_layers()) {
+            if ((size_t)in_all_dim * H > need) need = (size_t)in_all_dim * H;
+            if ((size_t)H * val_dim > need) need = (size_t)H * val_dim;
+        }
+        if (fp8_merge_scratch_elems < need) {
+            if (fp8_merge_scratch) { cudaFree(fp8_merge_scratch); fp8_merge_scratch = nullptr; }
+            LLM_CUDA_CHECK(cudaMalloc(&fp8_merge_scratch, need * sizeof(llm_t)));
+            fp8_merge_scratch_elems = need;
+        }
+
+        auto merge_one = [&](LLMFP8Weight& fW, const llm_t* W_base, int rows, int cols,
+                             int n_slices, const int* row_offs, const int* out_rows,
+                             const llm_t* const* As, const llm_t* const* Bs) {
+            if (!fW.data) return;
+            LLM_CUDA_CHECK(cudaMemcpyAsync(fp8_merge_scratch, W_base,
+                (size_t)rows * (size_t)cols * sizeof(llm_t), cudaMemcpyDeviceToDevice, stream));
+            for (int s = 0; s < n_slices; s++) {
+                if (As[s] && Bs[s] && out_rows[s] > 0) {
+                    // W_merged[row_off..row_off+out_rows, :] += sc * B (out_rows, r) @ A (r, cols)
+                    be->gemm_ex(false, false, out_rows[s], cols, r,
+                        Bs[s], r, As[s], cols,
+                        fp8_merge_scratch + (size_t)row_offs[s] * (size_t)cols, cols,
+                        stream, sc, 1.0f);
+                }
+            }
+            LLMFP8Context::quantize_weight_blk128(fW, fp8_merge_scratch, rows, cols, stream);
+        };
+
+        for (int l = 0; l < L; l++) {
+            const LLMLoRALayer& lo = lora[l];
+            if (cfg.is_linear_layer(l)) {
+                const llm_t* Aiq = lo.A_in_qkvz ? lo.A_in_qkvz : lo.A_in_qkv;
+                const llm_t* Aiz = lo.A_in_qkvz ? (lo.A_in_qkvz + (size_t)r * H) : lo.A_in_z;
+                int offs_in[2] = {0, conv_dim};
+                int outs_in[2] = {conv_dim, val_dim};
+                const llm_t* As_in[2] = {Aiq, Aiz};
+                const llm_t* Bs_in[2] = {lo.B_in_qkv, lo.B_in_z};
+                merge_one(layers[l].fp8_in_all, layers[l].w_in_all, in_all_dim, H,
+                          2, offs_in, outs_in, As_in, Bs_in);
+
+                int off0 = 0, out_h = H;
+                const llm_t* Ao_p = lo.A_out;
+                const llm_t* Bo_p = lo.B_out;
+                merge_one(layers[l].fp8_out_proj, layers[l].w_out_proj, H, val_dim,
+                          1, &off0, &out_h, &Ao_p, &Bo_p);
+            } else {
+                const llm_t* Aq = lo.Aqkv ? lo.Aqkv : lo.Aq;
+                const llm_t* Ak = lo.Aqkv ? (lo.Aqkv + (size_t)r * H) : lo.Ak;
+                const llm_t* Av = lo.Aqkv ? (lo.Aqkv + (size_t)2 * r * H) : lo.Av;
+                int offs_qkv[3] = {0, q_proj_dim, q_proj_dim + kv_dim};
+                int outs_qkv[3] = {q_proj_dim, kv_dim, kv_dim};
+                const llm_t* As_qkv[3] = {Aq, Ak, Av};
+                const llm_t* Bs_qkv[3] = {lo.Bq, lo.Bk, lo.Bv};
+                merge_one(layers[l].fp8_qkv, layers[l].w_qkv, qkv_dim, H,
+                          3, offs_qkv, outs_qkv, As_qkv, Bs_qkv);
+
+                int off0 = 0, out_h = H;
+                const llm_t* Ao_p = lo.Ao;
+                const llm_t* Bo_p = lo.Bo;
+                merge_one(layers[l].fp8_o, layers[l].w_o, H, q_dim,
+                          1, &off0, &out_h, &Ao_p, &Bo_p);
+            }
+            const llm_t* Ag = lo.Agu ? lo.Agu : lo.Ag;
+            const llm_t* Au = lo.Agu ? (lo.Agu + (size_t)r * H) : lo.Au;
+            int offs_gu[2] = {0, F};
+            int outs_gu[2] = {F, F};
+            const llm_t* As_gu[2] = {Ag, Au};
+            const llm_t* Bs_gu[2] = {lo.Bg, lo.Bu};
+            merge_one(layers[l].fp8_gate_up, layers[l].w_gate_up, 2 * F, H,
+                      2, offs_gu, outs_gu, As_gu, Bs_gu);
+
+            int off0 = 0, out_h = H;
+            const llm_t* Ad_p = lo.Ad;
+            const llm_t* Bd_p = lo.Bd;
+            merge_one(layers[l].fp8_down, layers[l].w_down, H, F,
+                      1, &off0, &out_h, &Ad_p, &Bd_p);
+        }
+        fp8_lora_merged = true;
     }
 
     // Rebase all parameter pointers to an alternate contiguous weight buffer (e.g. frozen ref policy in full-weight GRPO!)
@@ -1871,6 +1975,7 @@ struct LLMModel {
             if (ev_dq_free[i])  { cudaEventDestroy(ev_dq_free[i]);  ev_dq_free[i]  = nullptr; }
         }
         if (dq_stream) { cudaStreamDestroy(dq_stream); dq_stream = nullptr; }
+        if (fp8_merge_scratch) { cudaFree(fp8_merge_scratch); fp8_merge_scratch = nullptr; fp8_merge_scratch_elems = 0; }
         gdn_sc.free_all();
         fp8_ctx.free_all();
         fp8_w_alloc.free_all();
