@@ -1503,6 +1503,122 @@ static void cmd_merged_fp8_lora_test() {
     printf("[PASS] merged_fp8_lora_parity\n");
 }
 
+// Verify Milestone 2: GQA Tensor-Core FlashPrefill-Append Varlen kernel parity & speedup vs scalar reference
+static void cmd_flash_prefill_append_parity() {
+#if defined(LLM_PRECISION_FLOAT)
+    printf("[SKIP] flash_prefill_append_parity (BF16 only)\n");
+#else
+    LLMBackend be;
+    be.init("auto", 0, false);
+
+    struct Case { int B, nh, nkv, d, T_max; const char* name; };
+    Case cases[] = {
+        {16, 8,  8,  64,  256, "d=64_mha(gqa=1)"},
+        {16, 8,  4,  128, 512, "d=128_gqa2"},
+        {16, 16, 2,  128, 512, "d=128_gqa8"},
+        {64, 16, 4,  256, 2048, "Qwen3.5_d=256_gqa4_B64"},
+    };
+
+    uint64_t rng = 0x9E3779B97F4A7C15ULL;
+    auto next_f = [&]() {
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        return (((float)(int)((rng >> 33) & 0xFFFF) / 32768.0f) - 1.0f) * 0.7f;
+    };
+
+    for (const auto& tc : cases) {
+        std::vector<int> h_sp(tc.B), h_off(tc.B), h_len(tc.B);
+        int N_tot = 0, max_cl = 0;
+        for (int b = 0; b < tc.B; b++) {
+            // Mix of 0 (finished slot!), 1, 7, 16, 33, 85, 113 tokens & varied start_pos up to T_max-120
+            int lens[8] = {0, 1, 7, 16, 33, 64, 85, 113};
+            int cl = lens[b % 8];
+            if (cl > tc.T_max / 4) cl = tc.T_max / 4;
+            int sp = (b * 97) % (tc.T_max - cl - 1);
+            h_sp[b] = sp;
+            h_off[b] = N_tot;
+            h_len[b] = cl;
+            N_tot += cl;
+            if (cl > max_cl) max_cl = cl;
+        }
+
+        size_t q_n = (size_t)N_tot * tc.nh * tc.d;
+        size_t kv_n = (size_t)tc.B * tc.nkv * tc.T_max * tc.d;
+        std::vector<__nv_bfloat16> hQ(q_n), hK(kv_n), hV(kv_n);
+        for (size_t i = 0; i < q_n; i++) hQ[i] = llm_from_f32(next_f());
+        for (size_t i = 0; i < kv_n; i++) { hK[i] = llm_from_f32(next_f()); hV[i] = llm_from_f32(next_f()); }
+
+        __nv_bfloat16 *dQ = nullptr, *dK = nullptr, *dV = nullptr, *dO_ref = nullptr, *dO_tc = nullptr;
+        int *d_sp = nullptr, *d_off = nullptr, *d_len = nullptr;
+        LLM_CUDA_CHECK(cudaMalloc(&dQ, q_n * sizeof(__nv_bfloat16)));
+        LLM_CUDA_CHECK(cudaMalloc(&dK, kv_n * sizeof(__nv_bfloat16)));
+        LLM_CUDA_CHECK(cudaMalloc(&dV, kv_n * sizeof(__nv_bfloat16)));
+        LLM_CUDA_CHECK(cudaMalloc(&dO_ref, q_n * sizeof(__nv_bfloat16)));
+        LLM_CUDA_CHECK(cudaMalloc(&dO_tc, q_n * sizeof(__nv_bfloat16)));
+        LLM_CUDA_CHECK(cudaMalloc(&d_sp, tc.B * sizeof(int)));
+        LLM_CUDA_CHECK(cudaMalloc(&d_off, tc.B * sizeof(int)));
+        LLM_CUDA_CHECK(cudaMalloc(&d_len, tc.B * sizeof(int)));
+        LLM_CUDA_CHECK(cudaMemcpy(dQ, hQ.data(), q_n * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(dK, hK.data(), kv_n * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(dV, hV.data(), kv_n * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(d_sp, h_sp.data(), tc.B * sizeof(int), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(d_off, h_off.data(), tc.B * sizeof(int), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(d_len, h_len.data(), tc.B * sizeof(int), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemset(dO_ref, 0, q_n * sizeof(__nv_bfloat16)));
+        LLM_CUDA_CHECK(cudaMemset(dO_tc, 0, q_n * sizeof(__nv_bfloat16)));
+
+        int num_qt_ref = (max_cl + 7) / 8;
+        auto run_ref = [&]() {
+            if (tc.d <= 64) llm_flash_prefill_append_varlen_kernel<2><<<tc.B * tc.nh * num_qt_ref, 256>>>(dO_ref, dQ, dK, dV, d_sp, d_off, d_len, tc.B, tc.nh, tc.nkv, max_cl, tc.T_max, tc.d);
+            else if (tc.d <= 128) llm_flash_prefill_append_varlen_kernel<4><<<tc.B * tc.nh * num_qt_ref, 256>>>(dO_ref, dQ, dK, dV, d_sp, d_off, d_len, tc.B, tc.nh, tc.nkv, max_cl, tc.T_max, tc.d);
+            else llm_flash_prefill_append_varlen_kernel<8><<<tc.B * tc.nh * num_qt_ref, 256>>>(dO_ref, dQ, dK, dV, d_sp, d_off, d_len, tc.B, tc.nh, tc.nkv, max_cl, tc.T_max, tc.d);
+        };
+        auto run_tc = [&]() {
+            launch_llm_flash_prefill_append_varlen_tc(dO_tc, dQ, dK, dV, d_sp, d_off, d_len, tc.B, tc.nh, tc.nkv, max_cl, tc.T_max, tc.d, 0);
+        };
+
+        run_ref();
+        run_tc();
+        LLM_CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<__nv_bfloat16> hO_ref(q_n), hO_tc(q_n);
+        LLM_CUDA_CHECK(cudaMemcpy(hO_ref.data(), dO_ref, q_n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        LLM_CUDA_CHECK(cudaMemcpy(hO_tc.data(), dO_tc, q_n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        double dot = 0, na = 0, nb = 0, md = 0;
+        for (size_t i = 0; i < q_n; i++) {
+            double a = llm_to_f32(hO_ref[i]), b = llm_to_f32(hO_tc[i]);
+            dot += a * b; na += a * a; nb += b * b;
+            double diff = fabs(a - b);
+            if (diff > md) md = diff;
+        }
+        double cosv = dot / (sqrt(na * nb) + 1e-12);
+
+        // Micro-benchmark (20 iters)
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0); cudaEventCreate(&e1);
+        const int ITERS = 20;
+        cudaEventRecord(e0);
+        for (int it = 0; it < ITERS; it++) run_ref();
+        cudaEventRecord(e1); cudaEventSynchronize(e1);
+        float ms_ref = 0; cudaEventElapsedTime(&ms_ref, e0, e1); ms_ref /= ITERS;
+
+        cudaEventRecord(e0);
+        for (int it = 0; it < ITERS; it++) run_tc();
+        cudaEventRecord(e1); cudaEventSynchronize(e1);
+        float ms_tc = 0; cudaEventElapsedTime(&ms_tc, e0, e1); ms_tc /= ITERS;
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+
+        printf("  [M2 %-24s] cos=%.7f max_diff=%.2e | scalar=%.3fms -> tc_gqa=%.3fms (%.2fx)\n",
+            tc.name, cosv, md, ms_ref, ms_tc, ms_ref / (ms_tc + 1e-6f));
+        LLM_CHECK(cosv > 0.99995 && md < 2e-2, "M2 FlashPrefill-Append TC parity mismatch!");
+
+        cudaFree(dQ); cudaFree(dK); cudaFree(dV); cudaFree(dO_ref); cudaFree(dO_tc);
+        cudaFree(d_sp); cudaFree(d_off); cudaFree(d_len);
+    }
+    be.destroy();
+    printf("[PASS] flash_prefill_append_parity\n");
+#endif
+}
+
 int main(int argc, char** argv) {
     LLM_CHECK(argc >= 2, "usage: test_llm_components lora_parity|grpo_parity|optim_test|gen_leftpad|gsm8k_verifier ...");
     if (strcmp(argv[1], "lora_parity") == 0) {
@@ -1528,6 +1644,8 @@ int main(int argc, char** argv) {
         cmd_fp8_test();
     } else if (strcmp(argv[1], "merged_fp8_lora_parity") == 0) {
         cmd_merged_fp8_lora_test();
+    } else if (strcmp(argv[1], "flash_prefill_append_parity") == 0) {
+        cmd_flash_prefill_append_parity();
     } else if (strcmp(argv[1], "speedup_parity") == 0) {
         cmd_speedup_parity_test();
     } else if (strcmp(argv[1], "mt_gen_parity") == 0) {

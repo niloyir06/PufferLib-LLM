@@ -355,6 +355,255 @@ __global__ void __launch_bounds__(256) llm_flash_prefill_append_varlen_kernel(
     }
 }
 
+#if !defined(LLM_PRECISION_FLOAT)
+// Milestone 2: GQA-Grouped BF16 Tensor-Core FlashPrefill-Append Varlen Kernel (d <= 256).
+// - Groups up to WARPS=4 GQA query heads per KV head in a single block -> up to 4x less KV HBM traffic!
+// - Uses 128-bit uint4 vectorized K/V tile loads into bank-conflict-free shared memory (S_LD = D_PAD + 8).
+// - Computes Q@K^T and P@V on BF16 Tensor Cores (mma.sync.aligned.m16n8k16) with base-2 online softmax.
+template <int D_PAD, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32) llm_flash_prefill_append_varlen_tc_kernel(
+        __nv_bfloat16* __restrict__ out_flat,        // (N_tot, nh * d)
+        const __nv_bfloat16* __restrict__ Q_var,     // (N_tot, nh, d)
+        const __nv_bfloat16* __restrict__ k_cache,   // (max_B, nkv, T_max, d) shifted by slot_offset
+        const __nv_bfloat16* __restrict__ v_cache,   // (max_B, nkv, T_max, d) shifted by slot_offset
+        const int* __restrict__ start_pos,           // (B,)
+        const int* __restrict__ slot_off,            // (B,)
+        const int* __restrict__ slot_len,            // (B,)
+        int B, int nh, int nkv, int max_cl, int T_max, int d) {
+    constexpr int NK = D_PAD / 16;
+    constexpr int NCOLS = D_PAD / 8;
+    constexpr int S_LD = D_PAD + 8;
+
+    __shared__ __nv_bfloat16 s_K[16 * S_LD];
+    __shared__ __nv_bfloat16 s_V[16 * S_LD];
+
+    int group = nh / nkv;
+    int num_qt = (max_cl + 15) >> 4;
+    int total_warps = group * num_qt;
+    int blocks_per_bkv = (total_warps + WARPS - 1) / WARPS;
+
+    int blk = blockIdx.x;
+    int bkv_blk = blk % blocks_per_bkv;
+    int bkv = blk / blocks_per_bkv;
+    int b = bkv / nkv;
+    int kvh = bkv % nkv;
+    if (b >= B) return;
+
+    int clen = slot_len[b];
+    if (clen <= 0) return;
+
+    int w_base = bkv_blk * WARPS;
+    int qt_first = w_base / group;
+    if (qt_first * 16 >= clen) return; // block-uniform early exit!
+
+    int w_last = min(total_warps - 1, w_base + WARPS - 1);
+    int qt_last = w_last / group;
+    int max_t_blk = min(clen - 1, qt_last * 16 + 15);
+    int sp = start_pos[b];
+    int max_pos = min(T_max - 1, sp + max_t_blk);
+    if (max_pos < 0) return;
+    int max_kv_tile = max_pos >> 4;
+
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int r0 = lane >> 2;       // 0..7
+    int r8 = r0 + 8;          // 8..15
+    int c0 = (lane & 3) << 1; // 0, 2, 4, 6
+
+    int w_idx = w_base + warp;
+    int h_in_g = w_idx % group;
+    int qt = w_idx / group;
+    int q_start = qt * 16;
+    int h = kvh * group + h_in_g;
+    bool q_active = (w_idx < total_warps) && (q_start < clen);
+
+    int off_b = slot_off[b];
+    int q0_t = q_start + r0;
+    int q8_t = q_start + r8;
+    bool valid0 = q_active && (q0_t < clen);
+    bool valid8 = q_active && (q8_t < clen);
+    int q0_pos = valid0 ? min(T_max - 1, sp + q0_t) : -1;
+    int q8_pos = valid8 ? min(T_max - 1, sp + q8_t) : -1;
+    int q_end_pos = q_active ? min(T_max - 1, sp + min(clen - 1, q_start + 15)) : -1;
+
+    const __nv_bfloat16* qp0 = valid0 ? (Q_var + ((long)(off_b + q0_t) * nh + h) * d) : nullptr;
+    const __nv_bfloat16* qp8 = valid8 ? (Q_var + ((long)(off_b + q8_t) * nh + h) * d) : nullptr;
+
+    unsigned q_frags[NK][4];
+    #pragma unroll
+    for (int ks = 0; ks < NK; ks++) {
+        int ko = ks * 16;
+        q_frags[ks][0] = (valid0 && ko + c0     < d) ? *(const unsigned*)(qp0 + ko + c0)     : 0u;
+        q_frags[ks][1] = (valid8 && ko + c0     < d) ? *(const unsigned*)(qp8 + ko + c0)     : 0u;
+        q_frags[ks][2] = (valid0 && ko + c0 + 8 < d) ? *(const unsigned*)(qp0 + ko + c0 + 8) : 0u;
+        q_frags[ks][3] = (valid8 && ko + c0 + 8 < d) ? *(const unsigned*)(qp8 + ko + c0 + 8) : 0u;
+    }
+
+    const __nv_bfloat16* K_bh = k_cache + ((long)b * nkv + kvh) * T_max * d;
+    const __nv_bfloat16* V_bh = v_cache + ((long)b * nkv + kvh) * T_max * d;
+
+    float o_acc[NCOLS][4];
+    #pragma unroll
+    for (int nc = 0; nc < NCOLS; nc++) {
+        o_acc[nc][0] = 0.0f; o_acc[nc][1] = 0.0f;
+        o_acc[nc][2] = 0.0f; o_acc[nc][3] = 0.0f;
+    }
+    float m0 = -1e30f, m8 = -1e30f;
+    float l0 = 0.0f, l8 = 0.0f;
+    float scale_log2 = rsqrtf((float)d) * LLM_LOG2E;
+    bool exact_vec = (d == D_PAD);
+
+    for (int j = 0; j <= max_kv_tile; j++) {
+        int k_start = j * 16;
+        if (exact_vec) {
+            constexpr int VECS = D_PAD / 8;
+            constexpr int TOTAL_VECS = 16 * VECS;
+            const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+            #pragma unroll
+            for (int idx = tid; idx < TOTAL_VECS; idx += WARPS * 32) {
+                int kr = idx / VECS;
+                int kc = (idx % VECS) * 8;
+                int kpos = k_start + kr;
+                *(uint4*)&s_K[kr * S_LD + kc] = (kpos <= max_pos) ? __ldg((const uint4*)(K_bh + (long)kpos * d + kc)) : z4;
+                *(uint4*)&s_V[kr * S_LD + kc] = (kpos <= max_pos) ? __ldg((const uint4*)(V_bh + (long)kpos * d + kc)) : z4;
+            }
+        } else {
+            constexpr int PAIRS = 16 * (D_PAD / 2);
+            #pragma unroll
+            for (int idx = tid; idx < PAIRS; idx += WARPS * 32) {
+                int kr = idx / (D_PAD / 2);
+                int kc = (idx % (D_PAD / 2)) * 2;
+                int kpos = k_start + kr;
+                *(unsigned*)&s_K[kr * S_LD + kc] = (kpos <= max_pos && kc < d) ? *(const unsigned*)(K_bh + (long)kpos * d + kc) : 0u;
+                *(unsigned*)&s_V[kr * S_LD + kc] = (kpos <= max_pos && kc < d) ? *(const unsigned*)(V_bh + (long)kpos * d + kc) : 0u;
+            }
+        }
+        __syncthreads();
+
+        if (q_active && k_start <= q_end_pos) {
+            float s0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float s1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int ks = 0; ks < NK; ks++) {
+                int ko = ks * 16;
+                unsigned b0_0 = *(const unsigned*)&s_K[r0 * S_LD + ko + c0];
+                unsigned b1_0 = *(const unsigned*)&s_K[r0 * S_LD + ko + c0 + 8];
+                llm_fa_mma16x8(s0[0], s0[1], s0[2], s0[3],
+                    q_frags[ks][0], q_frags[ks][1], q_frags[ks][2], q_frags[ks][3],
+                    b0_0, b1_0);
+                unsigned b0_1 = *(const unsigned*)&s_K[r8 * S_LD + ko + c0];
+                unsigned b1_1 = *(const unsigned*)&s_K[r8 * S_LD + ko + c0 + 8];
+                llm_fa_mma16x8(s1[0], s1[1], s1[2], s1[3],
+                    q_frags[ks][0], q_frags[ks][1], q_frags[ks][2], q_frags[ks][3],
+                    b0_1, b1_1);
+            }
+
+            int kc0 = k_start + c0, kc1 = kc0 + 1, kc8 = kc0 + 8, kc9 = kc0 + 9;
+            bool ok00 = valid0 && (kc0 <= q0_pos);
+            bool ok01 = valid0 && (kc1 <= q0_pos);
+            bool ok10 = valid0 && (kc8 <= q0_pos);
+            bool ok11 = valid0 && (kc9 <= q0_pos);
+            bool ok02 = valid8 && (kc0 <= q8_pos);
+            bool ok03 = valid8 && (kc1 <= q8_pos);
+            bool ok12 = valid8 && (kc8 <= q8_pos);
+            bool ok13 = valid8 && (kc9 <= q8_pos);
+
+            s0[0] = ok00 ? s0[0] * scale_log2 : -1e30f;
+            s0[1] = ok01 ? s0[1] * scale_log2 : -1e30f;
+            s1[0] = ok10 ? s1[0] * scale_log2 : -1e30f;
+            s1[1] = ok11 ? s1[1] * scale_log2 : -1e30f;
+            s0[2] = ok02 ? s0[2] * scale_log2 : -1e30f;
+            s0[3] = ok03 ? s0[3] * scale_log2 : -1e30f;
+            s1[2] = ok12 ? s1[2] * scale_log2 : -1e30f;
+            s1[3] = ok13 ? s1[3] * scale_log2 : -1e30f;
+
+            float rm0 = fmaxf(fmaxf(s0[0], s0[1]), fmaxf(s1[0], s1[1]));
+            float rm8 = fmaxf(fmaxf(s0[2], s0[3]), fmaxf(s1[2], s1[3]));
+            rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffff, rm0, 1));
+            rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffff, rm0, 2));
+            rm8 = fmaxf(rm8, __shfl_xor_sync(0xffffffff, rm8, 1));
+            rm8 = fmaxf(rm8, __shfl_xor_sync(0xffffffff, rm8, 2));
+
+            float m0n = fmaxf(m0, rm0);
+            float m8n = fmaxf(m8, rm8);
+            float a0 = (m0 <= -1e29f) ? 0.0f : exp2f(m0 - m0n);
+            float a8 = (m8 <= -1e29f) ? 0.0f : exp2f(m8 - m8n);
+
+            s0[0] = ok00 ? exp2f(s0[0] - m0n) : 0.0f;
+            s0[1] = ok01 ? exp2f(s0[1] - m0n) : 0.0f;
+            s1[0] = ok10 ? exp2f(s1[0] - m0n) : 0.0f;
+            s1[1] = ok11 ? exp2f(s1[1] - m0n) : 0.0f;
+            s0[2] = ok02 ? exp2f(s0[2] - m8n) : 0.0f;
+            s0[3] = ok03 ? exp2f(s0[3] - m8n) : 0.0f;
+            s1[2] = ok12 ? exp2f(s1[2] - m8n) : 0.0f;
+            s1[3] = ok13 ? exp2f(s1[3] - m8n) : 0.0f;
+
+            float t0 = s0[0] + s0[1] + s1[0] + s1[1];
+            float t8 = s0[2] + s0[3] + s1[2] + s1[3];
+            t0 += __shfl_xor_sync(0xffffffff, t0, 1);
+            t0 += __shfl_xor_sync(0xffffffff, t0, 2);
+            t8 += __shfl_xor_sync(0xffffffff, t8, 1);
+            t8 += __shfl_xor_sync(0xffffffff, t8, 2);
+
+            l0 = l0 * a0 + t0;
+            l8 = l8 * a8 + t8;
+            m0 = m0n;
+            m8 = m8n;
+
+            unsigned pA[4];
+            llm_fa_frags_to_A(pA, s0, s1);
+            #pragma unroll
+            for (int nc = 0; nc < NCOLS; nc++) {
+                o_acc[nc][0] *= a0; o_acc[nc][1] *= a0;
+                o_acc[nc][2] *= a8; o_acc[nc][3] *= a8;
+                int ncol = nc * 8 + r0;
+                unsigned vb0 = llm_fa_pack_b2(s_V[c0 * S_LD + ncol], s_V[(c0 + 1) * S_LD + ncol]);
+                unsigned vb1 = llm_fa_pack_b2(s_V[(c0 + 8) * S_LD + ncol], s_V[(c0 + 9) * S_LD + ncol]);
+                llm_fa_mma16x8(o_acc[nc][0], o_acc[nc][1], o_acc[nc][2], o_acc[nc][3],
+                    pA[0], pA[1], pA[2], pA[3], vb0, vb1);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (q_active) {
+        float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+        float inv8 = (l8 > 0.0f) ? (1.0f / l8) : 0.0f;
+        __nv_bfloat16* op0 = valid0 ? (out_flat + ((long)(off_b + q0_t) * nh + h) * d) : nullptr;
+        __nv_bfloat16* op8 = valid8 ? (out_flat + ((long)(off_b + q8_t) * nh + h) * d) : nullptr;
+        #pragma unroll
+        for (int nc = 0; nc < NCOLS; nc++) {
+            int col = nc * 8 + c0;
+            if (valid0 && col < d) *(unsigned*)(op0 + col) = llm_fa_pack_f2(o_acc[nc][0] * inv0, o_acc[nc][1] * inv0);
+            if (valid8 && col < d) *(unsigned*)(op8 + col) = llm_fa_pack_f2(o_acc[nc][2] * inv8, o_acc[nc][3] * inv8);
+        }
+    }
+}
+
+static inline void launch_llm_flash_prefill_append_varlen_tc(
+        __nv_bfloat16* out_flat, const __nv_bfloat16* Q_var,
+        const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+        const int* start_pos, const int* slot_off, const int* slot_len,
+        int B, int nh, int nkv, int max_cl, int T_max, int d, cudaStream_t stream) {
+    constexpr int WARPS = 4;
+    int group = nh / nkv;
+    int num_qt = (max_cl + 15) >> 4;
+    int blocks_per_bkv = (group * num_qt + WARPS - 1) / WARPS;
+    int grid = B * nkv * blocks_per_bkv;
+    if (d <= 64) {
+        llm_flash_prefill_append_varlen_tc_kernel<64, WARPS><<<grid, WARPS * 32, 0, stream>>>(
+            out_flat, Q_var, k_cache, v_cache, start_pos, slot_off, slot_len, B, nh, nkv, max_cl, T_max, d);
+    } else if (d <= 128) {
+        llm_flash_prefill_append_varlen_tc_kernel<128, WARPS><<<grid, WARPS * 32, 0, stream>>>(
+            out_flat, Q_var, k_cache, v_cache, start_pos, slot_off, slot_len, B, nh, nkv, max_cl, T_max, d);
+    } else {
+        llm_flash_prefill_append_varlen_tc_kernel<256, WARPS><<<grid, WARPS * 32, 0, stream>>>(
+            out_flat, Q_var, k_cache, v_cache, start_pos, slot_off, slot_len, B, nh, nkv, max_cl, T_max, d);
+    }
+}
+#endif
+
 // Gather last real token hidden state from ragged `src` (N_tot, H) into `dst` (B, H).
 __global__ void llm_gather_varlen_ragged_last_kernel(llm_t* __restrict__ dst,
         const llm_t* __restrict__ src, const int* __restrict__ slot_off,
@@ -1774,6 +2023,12 @@ struct LLMGenerator {
                     m->rope_inv_freq, pf_tok_slot, pf_pos_ids, N_tot, nh, nkv, max_T, d, c.rms_norm_eps,
                     c.has_attn_gate ? pf_attn_gate : nullptr, c.eff_rotary_dim(), c.norm_add_one);
 
+#if !defined(LLM_PRECISION_FLOAT)
+                if (m->be->use_ampere_fa && (d & 1) == 0 && d <= 256) {
+                    launch_llm_flash_prefill_append_varlen_tc(
+                        pf_o, pf_Q, k_layer, v_layer, d_pos_b, d_slot_off, d_chunk_len, B, nh, nkv, max_cl, max_T, d, stream);
+                } else
+#endif
                 if (d <= 64) {
                     llm_flash_prefill_append_varlen_kernel<2><<<B * nh * num_qt, 256, 0, stream>>>(
                         pf_o, pf_Q, k_layer, v_layer, d_pos_b, d_slot_off, d_chunk_len, B, nh, nkv, max_cl, max_T, d);
