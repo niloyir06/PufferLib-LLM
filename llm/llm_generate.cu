@@ -985,6 +985,263 @@ __global__ void __launch_bounds__(128) llm_flash_decode_kernel(
     }
 }
 
+#if !defined(LLM_PRECISION_FLOAT)
+// Helper: load D_ELEMS contiguous BF16s from 100%-coalesced global address into float[D_ELEMS]
+template <int D_ELEMS>
+__device__ __forceinline__ void llm_ld_bf16_vec(float out[D_ELEMS], const __nv_bfloat16* ptr, int lane) {
+    if constexpr (D_ELEMS == 8) {
+        uint4 u = __ldg((const uint4*)ptr + lane);
+        const __nv_bfloat162* b2 = (const __nv_bfloat162*)&u;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            float2 f = __bfloat1622float2(b2[j]);
+            out[j * 2 + 0] = f.x;
+            out[j * 2 + 1] = f.y;
+        }
+    } else if constexpr (D_ELEMS == 4) {
+        uint2 u = __ldg((const uint2*)ptr + lane);
+        const __nv_bfloat162* b2 = (const __nv_bfloat162*)&u;
+        #pragma unroll
+        for (int j = 0; j < 2; j++) {
+            float2 f = __bfloat1622float2(b2[j]);
+            out[j * 2 + 0] = f.x;
+            out[j * 2 + 1] = f.y;
+        }
+    } else {
+        unsigned u = __ldg((const unsigned*)ptr + lane);
+        float2 f = __bfloat1622float2(*(const __nv_bfloat162*)&u);
+        out[0] = f.x;
+        out[1] = f.y;
+    }
+}
+
+template <int D_ELEMS>
+__device__ __forceinline__ void llm_st_bf16_vec(__nv_bfloat16* ptr, int lane, const float in[D_ELEMS]) {
+    if constexpr (D_ELEMS == 8) {
+        uint4 u;
+        __nv_bfloat162* b2 = (__nv_bfloat162*)&u;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) b2[j] = __floats2bfloat162_rn(in[j * 2 + 0], in[j * 2 + 1]);
+        *((uint4*)ptr + lane) = u;
+    } else if constexpr (D_ELEMS == 4) {
+        uint2 u;
+        __nv_bfloat162* b2 = (__nv_bfloat162*)&u;
+        #pragma unroll
+        for (int j = 0; j < 2; j++) b2[j] = __floats2bfloat162_rn(in[j * 2 + 0], in[j * 2 + 1]);
+        *((uint2*)ptr + lane) = u;
+    } else {
+        __nv_bfloat162 b2 = __floats2bfloat162_rn(in[0], in[1]);
+        *((unsigned*)ptr + lane) = *(const unsigned*)&b2;
+    }
+}
+
+// Milestone 3: GQA-Grouped + Vectorized (uint4/uint2/u32) Split-K FlashDecoding Kernel (d in {64, 128, 256}).
+// - Processes up to G_TILE=4 query heads sharing 1 KV head in a single block -> up to 4x less KV HBM reads!
+// - Contiguous per-lane layout [lane*D_ELEMS .. lane*D_ELEMS+D_ELEMS-1] enables 100%-coalesced 128-bit loads.
+// - Drop-in compatible with `llm_flash_decode_merge_kernel` when S > 1.
+template <int D_ELEMS, int G_TILE>
+__global__ void __launch_bounds__(128) llm_flash_decode_gqa_kernel(
+        __nv_bfloat16* __restrict__ out_flat,        // (B, nh * d) used when S == 1
+        float* __restrict__ part_acc,                // (B, nh, S, d) used when S > 1
+        float* __restrict__ part_ml,                 // (B, nh, S, 2) used when S > 1
+        const __nv_bfloat16* __restrict__ Q_cur,     // (B, nh, d)
+        const __nv_bfloat16* __restrict__ k_cache,   // (B, nkv, T_max, d)
+        const __nv_bfloat16* __restrict__ v_cache,   // (B, nkv, T_max, d)
+        const int* __restrict__ prompt_starts,       // (B,) optional left-pad offset
+        int B, int nh, int nkv, int T_max, int pos_val, int S,
+        const int* pos_d = nullptr, const int* pos_b_d = nullptr,
+        const unsigned char* finished = nullptr) {
+    constexpr int WARPS = 4;
+    constexpr int D = D_ELEMS * 32;
+    __shared__ float s_m[WARPS];
+    __shared__ float s_l[WARPS];
+    __shared__ float s_acc[WARPS][D];
+
+    int group = nh / nkv;
+    int g_blks = (group + G_TILE - 1) / G_TILE;
+    int split_id = blockIdx.x % S;
+    int tmp = blockIdx.x / S;
+    int g_blk = tmp % g_blks;
+    int bkv = tmp / g_blks;
+    int b = bkv / nkv;
+    int kvh = bkv % nkv;
+    if (b >= B) return;
+
+    int g_off = g_blk * G_TILE;
+    int g_cnt = group - g_off;
+    if (g_cnt > G_TILE) g_cnt = G_TILE;
+    int h_base = kvh * group + g_off;
+
+    int pos = pos_b_d ? pos_b_d[b] : (pos_d ? pos_d[0] : pos_val);
+    if ((finished && finished[b]) || pos < 0 || pos >= T_max) {
+        if (S > 1 && threadIdx.x == 0) {
+            for (int g = 0; g < g_cnt; g++) {
+                int bh = b * nh + h_base + g;
+                part_ml[((long)bh * S + split_id) * 2 + 0] = -1e30f;
+                part_ml[((long)bh * S + split_id) * 2 + 1] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+
+    float q_reg[G_TILE][D_ELEMS];
+    float acc[G_TILE][D_ELEMS];
+    float m[G_TILE];
+    float l[G_TILE];
+    #pragma unroll
+    for (int g = 0; g < G_TILE; g++) {
+        m[g] = -1e30f;
+        l[g] = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < D_ELEMS; c++) acc[g][c] = 0.0f;
+        if (g < g_cnt) {
+            const __nv_bfloat16* qp = Q_cur + ((long)b * nh + h_base + g) * D;
+            llm_ld_bf16_vec<D_ELEMS>(q_reg[g], qp, lane);
+        } else {
+            #pragma unroll
+            for (int c = 0; c < D_ELEMS; c++) q_reg[g][c] = 0.0f;
+        }
+    }
+
+    const __nv_bfloat16* k_bh = k_cache + ((long)b * nkv + kvh) * T_max * D;
+    const __nv_bfloat16* v_bh = v_cache + ((long)b * nkv + kvh) * T_max * D;
+
+    int k_min = prompt_starts ? prompt_starts[b] : 0;
+    if (k_min > pos) k_min = pos;
+    int total_k = (pos + 1) - k_min;
+    int chunk = (total_k + S - 1) / S;
+    int k_beg = k_min + split_id * chunk;
+    int k_end = min(pos + 1, k_beg + chunk);
+
+    float scale_log2 = rsqrtf((float)D) * LLM_LOG2E;
+
+    for (int k = k_beg + warp; k < k_end; k += WARPS) {
+        float kv[D_ELEMS];
+        llm_ld_bf16_vec<D_ELEMS>(kv, k_bh + (long)k * D, lane);
+
+        float alpha[G_TILE], p[G_TILE];
+        #pragma unroll
+        for (int g = 0; g < G_TILE; g++) {
+            if (g < g_cnt) {
+                float dot = 0.0f;
+                #pragma unroll
+                for (int c = 0; c < D_ELEMS; c++) dot = fmaf(q_reg[g][c], kv[c], dot);
+                dot = llm_warp_sum(dot) * scale_log2;
+                float m_new = fmaxf(m[g], dot);
+                float a = (m[g] <= -1e29f) ? 0.0f : exp2f(m[g] - m_new);
+                float pv = exp2f(dot - m_new);
+                l[g] = l[g] * a + pv;
+                m[g] = m_new;
+                alpha[g] = a;
+                p[g] = pv;
+            }
+        }
+
+        float vv[D_ELEMS];
+        llm_ld_bf16_vec<D_ELEMS>(vv, v_bh + (long)k * D, lane);
+
+        #pragma unroll
+        for (int g = 0; g < G_TILE; g++) {
+            if (g < g_cnt) {
+                float a = alpha[g], pv = p[g];
+                #pragma unroll
+                for (int c = 0; c < D_ELEMS; c++) {
+                    acc[g][c] = fmaf(pv, vv[c], acc[g][c] * a);
+                }
+            }
+        }
+    }
+
+    // Sequential per-head intra-block merge across 4 warps (compile-time unrolled g keeps acc[][] 100% in registers!)
+    #pragma unroll
+    for (int g = 0; g < G_TILE; g++) {
+        if (g < g_cnt) {
+            if (lane == 0) {
+                s_m[warp] = m[g];
+                s_l[warp] = l[g];
+            }
+            #pragma unroll
+            for (int c = 0; c < D_ELEMS; c++) {
+                s_acc[warp][lane * D_ELEMS + c] = acc[g][c];
+            }
+        }
+        __syncthreads();
+
+        if (g < g_cnt && warp == 0) {
+            float m_blk = -1e30f;
+            #pragma unroll
+            for (int w = 0; w < WARPS; w++) m_blk = fmaxf(m_blk, s_m[w]);
+
+            float l_blk = 0.0f;
+            float w_scale[WARPS];
+            #pragma unroll
+            for (int w = 0; w < WARPS; w++) {
+                w_scale[w] = (s_m[w] <= -1e29f) ? 0.0f : exp2f(s_m[w] - m_blk);
+                l_blk += s_l[w] * w_scale[w];
+            }
+
+            int h = h_base + g;
+            int bh = b * nh + h;
+            if (S == 1) {
+                float inv_l = (l_blk > 0.0f) ? (1.0f / l_blk) : 0.0f;
+                float out_v[D_ELEMS];
+                #pragma unroll
+                for (int c = 0; c < D_ELEMS; c++) {
+                    int di = lane * D_ELEMS + c;
+                    float v = 0.0f;
+                    #pragma unroll
+                    for (int w = 0; w < WARPS; w++) v += s_acc[w][di] * w_scale[w];
+                    out_v[c] = v * inv_l;
+                }
+                llm_st_bf16_vec<D_ELEMS>(out_flat + (long)b * (nh * D) + (long)h * D, lane, out_v);
+            } else {
+                if (lane == 0) {
+                    part_ml[((long)bh * S + split_id) * 2 + 0] = m_blk;
+                    part_ml[((long)bh * S + split_id) * 2 + 1] = l_blk;
+                }
+                float* dst_p = part_acc + ((long)bh * S + split_id) * D;
+                #pragma unroll
+                for (int c = 0; c < D_ELEMS; c++) {
+                    int di = lane * D_ELEMS + c;
+                    float v = 0.0f;
+                    #pragma unroll
+                    for (int w = 0; w < WARPS; w++) v += s_acc[w][di] * w_scale[w];
+                    dst_p[di] = v;
+                }
+            }
+        }
+        if (g + 1 < G_TILE) __syncthreads();
+    }
+}
+
+static inline void launch_llm_flash_decode_gqa(
+        __nv_bfloat16* out_flat, float* part_acc, float* part_ml,
+        const __nv_bfloat16* Q_cur, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+        const int* prompt_starts, int B, int nh, int nkv, int T_max, int d, int pos, int S,
+        const int* pos_d, const int* pos_b_d, const unsigned char* finished, cudaStream_t stream) {
+    int group = nh / nkv;
+    int g_tile = (group >= 4) ? 4 : ((group >= 2) ? 2 : 1);
+    int g_blks = (group + g_tile - 1) / g_tile;
+    int grid = B * nkv * g_blks * S;
+    if (d == 64) {
+        if (g_tile == 4)      llm_flash_decode_gqa_kernel<2, 4><<<grid, 128, 0, stream>>>(out_flat, part_acc, part_ml, Q_cur, k_cache, v_cache, prompt_starts, B, nh, nkv, T_max, pos, S, pos_d, pos_b_d, finished);
+        else if (g_tile == 2) llm_flash_decode_gqa_kernel<2, 2><<<grid, 128, 0, stream>>>(out_flat, part_acc, part_ml, Q_cur, k_cache, v_cache, prompt_starts, B, nh, nkv, T_max, pos, S, pos_d, pos_b_d, finished);
+        else                  llm_flash_decode_gqa_kernel<2, 1><<<grid, 128, 0, stream>>>(out_flat, part_acc, part_ml, Q_cur, k_cache, v_cache, prompt_starts, B, nh, nkv, T_max, pos, S, pos_d, pos_b_d, finished);
+    } else if (d == 128) {
+        if (g_tile == 4)      llm_flash_decode_gqa_kernel<4, 4><<<grid, 128, 0, stream>>>(out_flat, part_acc, part_ml, Q_cur, k_cache, v_cache, prompt_starts, B, nh, nkv, T_max, pos, S, pos_d, pos_b_d, finished);
+        else if (g_tile == 2) llm_flash_decode_gqa_kernel<4, 2><<<grid, 128, 0, stream>>>(out_flat, part_acc, part_ml, Q_cur, k_cache, v_cache, prompt_starts, B, nh, nkv, T_max, pos, S, pos_d, pos_b_d, finished);
+        else                  llm_flash_decode_gqa_kernel<4, 1><<<grid, 128, 0, stream>>>(out_flat, part_acc, part_ml, Q_cur, k_cache, v_cache, prompt_starts, B, nh, nkv, T_max, pos, S, pos_d, pos_b_d, finished);
+    } else {
+        if (g_tile == 4)      llm_flash_decode_gqa_kernel<8, 4><<<grid, 128, 0, stream>>>(out_flat, part_acc, part_ml, Q_cur, k_cache, v_cache, prompt_starts, B, nh, nkv, T_max, pos, S, pos_d, pos_b_d, finished);
+        else if (g_tile == 2) llm_flash_decode_gqa_kernel<8, 2><<<grid, 128, 0, stream>>>(out_flat, part_acc, part_ml, Q_cur, k_cache, v_cache, prompt_starts, B, nh, nkv, T_max, pos, S, pos_d, pos_b_d, finished);
+        else                  llm_flash_decode_gqa_kernel<8, 1><<<grid, 128, 0, stream>>>(out_flat, part_acc, part_ml, Q_cur, k_cache, v_cache, prompt_starts, B, nh, nkv, T_max, pos, S, pos_d, pos_b_d, finished);
+    }
+}
+#endif
+
 __global__ void llm_flash_decode_merge_kernel(
         llm_t* __restrict__ out_flat,
         const float* __restrict__ part_acc,
@@ -1759,9 +2016,20 @@ struct LLMGenerator {
 
         int S = 1;
         int ref_pos = (pos_d || pos_b_d) ? max_T : pos;
-        if (B * nh < 2 * m->be->sm_count && ref_pos >= 32) S = 4;
-        if (B * nh < m->be->sm_count && ref_pos >= 256) S = 8;
-        if (B * nh * 2 < m->be->sm_count && ref_pos >= 512) S = 16;
+#if !defined(LLM_PRECISION_FLOAT)
+        bool use_gqa_dec = (d == 64 || d == 128 || d == 256);
+#else
+        bool use_gqa_dec = false;
+#endif
+        int dec_base_blks = B * nh;
+        if (use_gqa_dec) {
+            int g_grp = nh / nkv;
+            int g_tile = (g_grp >= 4) ? 4 : ((g_grp >= 2) ? 2 : 1);
+            dec_base_blks = B * nkv * ((g_grp + g_tile - 1) / g_tile);
+        }
+        if (dec_base_blks < 2 * m->be->sm_count && ref_pos >= 32) S = 4;
+        if (dec_base_blks < m->be->sm_count && ref_pos >= 256) S = 8;
+        if (dec_base_blks * 2 < m->be->sm_count && ref_pos >= 512) S = 16;
         if (S > max_splits) S = max_splits;
 
         if (async_nf4 && L > 0) m->nf4_prefetch(0, m->layer_first_q(0), stream);
@@ -1835,6 +2103,12 @@ struct LLMGenerator {
                     pos, pos_d, pos_b_d, finished_d,
                     c.has_attn_gate ? attn_gate : nullptr, c.eff_rotary_dim(), c.norm_add_one);
 
+#if !defined(LLM_PRECISION_FLOAT)
+                if (use_gqa_dec) {
+                    launch_llm_flash_decode_gqa(o_flat, part_acc, part_ml, Q_cur, k_layer, v_layer,
+                        prompt_starts_d, B, nh, nkv, max_T, d, pos, S, pos_d, pos_b_d, finished_d, stream);
+                } else
+#endif
                 if (d <= 64) {
                     llm_flash_decode_kernel<2><<<B * nh * S, 128, 0, stream>>>(
                         o_flat, part_acc, part_ml, Q_cur, k_layer, v_layer, prompt_starts_d,
