@@ -1,5 +1,6 @@
 #pragma once
 #include "llm_kernels.cu"
+#include <vector>
 #ifndef LLM_PRECISION_FLOAT
 #include <cuda_fp16.h>
 #endif
@@ -504,6 +505,76 @@ __global__ void llm_gdn_bwd_alog_dtbias_kernel(
 // 3. Fused Flash-Linear-Attention (FLA) Chunkwise WY/UT Gated Delta-Rule (C=64)
 // ----------------------------------------------------------------------------
 
+struct LLMGDNChunkFwdPtrs {
+    llm_t *Q = nullptr, *K = nullptr, *V = nullptr;
+    llm_t *k_beta = nullptr, *k_beta_g = nullptr, *q_g = nullptr, *k_g = nullptr;
+    llm_t *L_ut = nullptr, *M_inv = nullptr, *A_qk = nullptr;
+    llm_t *U = nullptr, *W = nullptr, *v_new = nullptr, *O = nullptr;
+    llm_t *S_ckpt = nullptr;
+    float *beta = nullptr, *g = nullptr, *G = nullptr, *chunk_decay = nullptr;
+};
+
+// Auto-budgeted per-layer forward cache for GDN chunk intermediates (eliminates backward GDN recompute!)
+struct LLMGDNChunkFwdCache {
+    LLMAllocator alloc;
+    std::vector<LLMGDNChunkFwdPtrs> slots;
+
+    static size_t bytes_per_slot(int B, int T, int nv, int dk, int dv) {
+        int T_pad = ((T + LLM_GDN_CHUNK - 1) / LLM_GDN_CHUNK) * LLM_GDN_CHUNK;
+        size_t BNV = (size_t)B * nv;
+        size_t NC = (size_t)(T_pad / LLM_GDN_CHUNK);
+        size_t BT = BNV * T_pad;
+        size_t CC = BNV * NC * LLM_GDN_CHUNK * LLM_GDN_CHUNK;
+        auto a256 = [](size_t b) { return LLMAllocator::align256(b); };
+        return a256(BT * dk * sizeof(llm_t)) * 6      // Q, K, k_beta, k_beta_g, q_g, k_g
+             + a256(BT * dv * sizeof(llm_t)) * 4      // V, U, v_new, O
+             + a256(BT * dk * sizeof(llm_t))          // W
+             + a256(CC * sizeof(llm_t)) * 3           // L_ut, M_inv, A_qk
+             + a256(BNV * NC * dk * dv * sizeof(llm_t)) // S_ckpt
+             + a256(BT * sizeof(float)) * 3           // beta, g, G
+             + a256(BNV * NC * sizeof(float));        // chunk_decay
+    }
+
+    void init(int num_slots, int B, int T, int nv, int dk, int dv) {
+        slots.clear();
+        if (num_slots <= 0) return;
+        int T_pad = ((T + LLM_GDN_CHUNK - 1) / LLM_GDN_CHUNK) * LLM_GDN_CHUNK;
+        size_t BNV = (size_t)B * nv;
+        size_t NC = (size_t)(T_pad / LLM_GDN_CHUNK);
+        size_t BT = BNV * T_pad;
+        size_t CC = BNV * NC * LLM_GDN_CHUNK * LLM_GDN_CHUNK;
+        slots.resize((size_t)num_slots);
+        for (int i = 0; i < num_slots; i++) {
+            auto& p = slots[(size_t)i];
+            alloc.reg(&p.Q, BT * dk);
+            alloc.reg(&p.K, BT * dk);
+            alloc.reg(&p.V, BT * dv);
+            alloc.reg(&p.k_beta, BT * dk);
+            alloc.reg(&p.k_beta_g, BT * dk);
+            alloc.reg(&p.q_g, BT * dk);
+            alloc.reg(&p.k_g, BT * dk);
+            alloc.reg(&p.L_ut, CC);
+            alloc.reg(&p.M_inv, CC);
+            alloc.reg(&p.A_qk, CC);
+            alloc.reg(&p.U, BT * dv);
+            alloc.reg(&p.W, BT * dk);
+            alloc.reg(&p.v_new, BT * dv);
+            alloc.reg(&p.O, BT * dv);
+            alloc.reg(&p.S_ckpt, BNV * NC * dk * dv);
+            alloc.reg(&p.beta, BT);
+            alloc.reg(&p.g, BT);
+            alloc.reg(&p.G, BT);
+            alloc.reg(&p.chunk_decay, BNV * NC);
+        }
+        alloc.allocate(true);
+    }
+
+    void free_all() {
+        slots.clear();
+        alloc.free_all();
+    }
+};
+
 struct LLMGDNChunkScratch {
     LLMAllocator alloc;
     // Matrix tensors in llm_t (BF16 Tensor-Core fast path in BF16 builds, exact FP32 in FP32 builds!)
@@ -529,8 +600,24 @@ struct LLMGDNChunkScratch {
     float *d_chunk_decay = nullptr;                       // (B, nv, NC) FP32
     llm_t *dQ = nullptr, *dK = nullptr, *dV = nullptr;    // (B, nv, T_pad, dk/dv)
     float *d_beta = nullptr, *d_g = nullptr;              // (B, nv, T_pad) FP32
+    LLMGDNChunkFwdPtrs default_fwd{};
 
     int cap_B = 0, cap_T_pad = 0, cap_nv = 0, cap_dk = 0, cap_dv = 0;
+
+    LLMGDNChunkFwdPtrs snapshot_fwd() const {
+        return LLMGDNChunkFwdPtrs{Q, K, V, k_beta, k_beta_g, q_g, k_g, L_ut, M_inv, A_qk,
+            U, W, v_new, O, S_ckpt, beta, g, G, chunk_decay};
+    }
+
+    void bind_fwd(const LLMGDNChunkFwdPtrs& p) {
+        Q = p.Q; K = p.K; V = p.V;
+        k_beta = p.k_beta; k_beta_g = p.k_beta_g; q_g = p.q_g; k_g = p.k_g;
+        L_ut = p.L_ut; M_inv = p.M_inv; A_qk = p.A_qk;
+        U = p.U; W = p.W; v_new = p.v_new; O = p.O; S_ckpt = p.S_ckpt;
+        beta = p.beta; g = p.g; G = p.G; chunk_decay = p.chunk_decay;
+    }
+
+    void restore_default_fwd() { bind_fwd(default_fwd); }
 
     void init(int B, int T, int nv, int dk, int dv, bool for_training) {
         cap_B = B;
@@ -567,7 +654,9 @@ struct LLMGDNChunkScratch {
             alloc.reg(&S_ckpt, BNV * NC * dk * dv);
             alloc.reg(&dS_ckpt, BNV * NC * dk * dv);
             alloc.reg(&dO, BT * dv);
+#if defined(LLM_PRECISION_FLOAT)
             alloc.reg(&dS, BNV * dk * dv);
+#endif
             alloc.reg(&d_q_g, BT * dk);
             alloc.reg(&d_k_g, BT * dk);
             alloc.reg(&d_w, BT * dk);
@@ -585,6 +674,7 @@ struct LLMGDNChunkScratch {
             alloc.reg(&d_g, BT);
         }
         alloc.allocate(true);
+        default_fwd = snapshot_fwd();
     }
 
     void free_all() { alloc.free_all(); }

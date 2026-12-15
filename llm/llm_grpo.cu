@@ -500,7 +500,7 @@ static void model_grpo_forward_backward(LLMModel& m,
         int cn = (c + m.ce_chunk <= N) ? m.ce_chunk : (N - c);
         m.be->linear_fwd(m.h_final + (long)c * H, m.lm_head, m.logits_chunk, cn, V, H, stream);
         llm_grpo_chunk_bwd_kernel<<<cn, 512, 0, stream>>>(
-            m.logits_chunk, targets_d + c, mask_d + c, old_lp_d + c,
+            m.logits_chunk, targets_d + c, mask_d + c, old_lp_d ? (old_lp_d + c) : nullptr,
             ref_lp_d ? (ref_lp_d + c) : nullptr, adv_d + c, metrics_d,
             cn, V, inv_T, clip_eps, kl_coef, grad_scale_val, grad_scale_d);
         m.be->linear_bwd_dx(m.logits_chunk, m.lm_head, m.tmp_h + (long)c * H, cn, V, H, stream);

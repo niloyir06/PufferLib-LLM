@@ -2409,6 +2409,136 @@ static void cmd_m6_rollout_opt_parity() {
     printf("[PASS] m6_rollout_opt_parity\n");
 }
 
+// Verify T2: Per-layer cached GDN forward state produces 0.00e+00 bit-identical gradients vs uncached recompute!
+static void cmd_t2_gdn_cache_parity() {
+    LLMBackend be;
+    be.init("auto", 0, false);
+
+    LLMModelConfig cfg{};
+    cfg.vocab_size = 512;
+    cfg.hidden_size = 256;
+    cfg.intermediate_size = 512;
+    cfg.num_layers = 4; // 3 DeltaNet linear layers (0,1,2) + 1 Full-Attn layer (3)
+    cfg.num_heads = 8;
+    cfg.num_kv_heads = 2;
+    cfg.head_dim = 128;
+    cfg.max_seq_len = 256;
+    cfg.rms_norm_eps = 1e-6f;
+    cfg.rope_theta = 10000.0f;
+    cfg.tie_word_embeddings = 1;
+    cfg.has_qk_norm = 1;
+    cfg.has_attn_gate = 1;
+    cfg.norm_add_one = 1;
+    cfg.full_attn_interval = 4;
+    cfg.lin_num_k_heads = 2;
+    cfg.lin_num_v_heads = 4;
+    cfg.lin_head_k_dim = 128;
+    cfg.lin_head_v_dim = 128;
+    cfg.lin_conv_k = 4;
+
+    LLMLoRAConfig lc{};
+    lc.rank = 16;
+    lc.alpha = 32.0f;
+
+    LLMModel m;
+    m.init_params(cfg, &be, false);
+    {
+        size_t n_base = m.param_alloc.total_bytes / sizeof(llm_t);
+        std::vector<llm_t> hb(n_base);
+        uint64_t rng = 0x987654321ABCDEFULL;
+        for (size_t i = 0; i < n_base; i++) {
+            rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+            float v = (((float)(int)((rng >> 33) & 0xFFFF) / 32768.0f) - 1.0f) * 0.08f;
+            hb[i] = llm_from_f32(v);
+        }
+        LLM_CUDA_CHECK(cudaMemcpy(m.param_alloc.base, hb.data(), m.param_alloc.total_bytes, cudaMemcpyHostToDevice));
+        std::vector<llm_t> ones_h(cfg.hidden_size, llm_from_f32(0.1f));
+        std::vector<llm_t> ones_d(cfg.head_dim, llm_from_f32(0.1f));
+        std::vector<llm_t> ones_dv(cfg.lin_head_v_dim, llm_from_f32(1.0f));
+        std::vector<float> alog(cfg.lin_num_v_heads, -1.0f);
+        std::vector<float> dtb(cfg.lin_num_v_heads, 0.0f);
+        LLM_CUDA_CHECK(cudaMemcpy(m.final_norm, ones_h.data(), ones_h.size() * sizeof(llm_t), cudaMemcpyHostToDevice));
+        for (int l = 0; l < cfg.num_layers; l++) {
+            LLM_CUDA_CHECK(cudaMemcpy(m.layers[l].norm1, ones_h.data(), ones_h.size() * sizeof(llm_t), cudaMemcpyHostToDevice));
+            LLM_CUDA_CHECK(cudaMemcpy(m.layers[l].norm2, ones_h.data(), ones_h.size() * sizeof(llm_t), cudaMemcpyHostToDevice));
+            if (cfg.is_linear_layer(l)) {
+                LLM_CUDA_CHECK(cudaMemcpy(m.layers[l].gdn_A_log, alog.data(), alog.size() * sizeof(float), cudaMemcpyHostToDevice));
+                LLM_CUDA_CHECK(cudaMemcpy(m.layers[l].gdn_dt_bias, dtb.data(), dtb.size() * sizeof(float), cudaMemcpyHostToDevice));
+                LLM_CUDA_CHECK(cudaMemcpy(m.layers[l].gdn_norm, ones_dv.data(), ones_dv.size() * sizeof(llm_t), cudaMemcpyHostToDevice));
+            } else {
+                LLM_CUDA_CHECK(cudaMemcpy(m.layers[l].q_norm, ones_d.data(), ones_d.size() * sizeof(llm_t), cudaMemcpyHostToDevice));
+                LLM_CUDA_CHECK(cudaMemcpy(m.layers[l].k_norm, ones_d.data(), ones_d.size() * sizeof(llm_t), cudaMemcpyHostToDevice));
+            }
+        }
+    }
+    m.init_lora(lc, 77ULL);
+    m.init_train(1, 192, 64, false, false, false, -1);
+    LLM_CHECK(m.gdn_cached_layers == 2, "T2 expected 2 cached linear layers (layers 0,1 + last_lin_layer=2)!");
+
+    const int T = 192;
+    std::vector<int> h_tok(T), h_doc(T), h_pos(T), h_tgt(T);
+    std::vector<float> h_msk(T, 0.0f), h_adv(T, 0.0f);
+    for (int t = 0; t < T; t++) {
+        h_tok[t] = (t * 17 + 5) % cfg.vocab_size;
+        h_tgt[t] = ((t + 1) * 17 + 5) % cfg.vocab_size;
+        h_doc[t] = (t < 100) ? 0 : 1;
+        h_pos[t] = (t < 100) ? t : (t - 100);
+        if ((t >= 60 && t < 95) || (t >= 140 && t < 185)) { h_msk[t] = 1.0f; h_adv[t] = (t < 100) ? 1.0f : -1.0f; }
+    }
+    int *d_tok = nullptr, *d_doc = nullptr, *d_pos = nullptr, *d_tgt = nullptr;
+    float *d_msk = nullptr, *d_adv = nullptr, *d_met = nullptr;
+    LLM_CUDA_CHECK(cudaMalloc(&d_tok, T * sizeof(int)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_doc, T * sizeof(int)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_pos, T * sizeof(int)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_tgt, T * sizeof(int)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_msk, T * sizeof(float)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_adv, T * sizeof(float)));
+    LLM_CUDA_CHECK(cudaMalloc(&d_met, 3 * sizeof(float)));
+    LLM_CUDA_CHECK(cudaMemcpy(d_tok, h_tok.data(), T * sizeof(int), cudaMemcpyHostToDevice));
+    LLM_CUDA_CHECK(cudaMemcpy(d_doc, h_doc.data(), T * sizeof(int), cudaMemcpyHostToDevice));
+    LLM_CUDA_CHECK(cudaMemcpy(d_pos, h_pos.data(), T * sizeof(int), cudaMemcpyHostToDevice));
+    LLM_CUDA_CHECK(cudaMemcpy(d_tgt, h_tgt.data(), T * sizeof(int), cudaMemcpyHostToDevice));
+    LLM_CUDA_CHECK(cudaMemcpy(d_msk, h_msk.data(), T * sizeof(float), cudaMemcpyHostToDevice));
+    LLM_CUDA_CHECK(cudaMemcpy(d_adv, h_adv.data(), T * sizeof(float), cudaMemcpyHostToDevice));
+
+    // 1. Run with T2 GDN forward cache enabled (gdn_cached_layers == 2)
+    m.zero_grads(0);
+    LLM_CUDA_CHECK(cudaMemset(d_met, 0, 3 * sizeof(float)));
+    model_grpo_forward_backward(m, d_tok, d_tgt, d_msk, nullptr, nullptr, d_adv, d_met,
+        1, T, 1.0f, 0.2f, 0.0f, 1.0f / 80.0f, nullptr, 0, d_doc, d_pos);
+    LLM_CUDA_CHECK(cudaDeviceSynchronize());
+    size_t ng = m.grad_buffer_floats();
+    std::vector<float> g_cached(ng), g_uncached(ng);
+    LLM_CUDA_CHECK(cudaMemcpy(g_cached.data(), m.grad_buffer_base(), ng * sizeof(float), cudaMemcpyDeviceToHost));
+
+    // 2. Disable GDN cache (forces backward recompute) and verify 0.00e+00 exact parity!
+    std::vector<int> saved_idx = m.gdn_layer_cache_idx;
+    std::fill(m.gdn_layer_cache_idx.begin(), m.gdn_layer_cache_idx.end(), -1);
+    m.zero_grads(0);
+    LLM_CUDA_CHECK(cudaMemset(d_met, 0, 3 * sizeof(float)));
+    model_grpo_forward_backward(m, d_tok, d_tgt, d_msk, nullptr, nullptr, d_adv, d_met,
+        1, T, 1.0f, 0.2f, 0.0f, 1.0f / 80.0f, nullptr, 0, d_doc, d_pos);
+    LLM_CUDA_CHECK(cudaDeviceSynchronize());
+    LLM_CUDA_CHECK(cudaMemcpy(g_uncached.data(), m.grad_buffer_base(), ng * sizeof(float), cudaMemcpyDeviceToHost));
+    m.gdn_layer_cache_idx = saved_idx;
+
+    double dot = 0, na = 0, nb = 0, gmax = 0;
+    for (size_t i = 0; i < ng; i++) {
+        double a = g_cached[i], b = g_uncached[i];
+        dot += a * b; na += a * a; nb += b * b;
+        double d = fabs(a - b); if (d > gmax) gmax = d;
+    }
+    double gcos = dot / (sqrt(na * nb) + 1e-12);
+    printf("  [T2 GDN Fwd Cache (2/2 cached + last)] grad_cos=%.7f max_diff=%.2e\n", gcos, gmax);
+    LLM_CHECK(gcos > 0.9999999 && gmax == 0.0, "T2 cached GDN backward grads diverged!");
+
+    cudaFree(d_tok); cudaFree(d_doc); cudaFree(d_pos); cudaFree(d_tgt);
+    cudaFree(d_msk); cudaFree(d_adv); cudaFree(d_met);
+    m.free_all();
+    be.destroy();
+    printf("[PASS] t2_gdn_cache_parity\n");
+}
+
 int main(int argc, char** argv) {
     LLM_CHECK(argc >= 2, "usage: test_llm_components lora_parity|grpo_parity|optim_test|gen_leftpad|gsm8k_verifier ...");
     if (strcmp(argv[1], "lora_parity") == 0) {
@@ -2444,6 +2574,8 @@ int main(int argc, char** argv) {
         cmd_gdn_fused_recurrent_parity();
     } else if (strcmp(argv[1], "m6_rollout_opt_parity") == 0) {
         cmd_m6_rollout_opt_parity();
+    } else if (strcmp(argv[1], "t2_gdn_cache_parity") == 0) {
+        cmd_t2_gdn_cache_parity();
     } else if (strcmp(argv[1], "speedup_parity") == 0) {
         cmd_speedup_parity_test();
     } else if (strcmp(argv[1], "mt_gen_parity") == 0) {

@@ -214,6 +214,9 @@ struct LLMModel {
     llm_t* d_attn_gate = nullptr; // (N, q_dim) optional (Qwen3.5 gated attention)
     // Shared Gated DeltaNet scratch (allocated once when cfg.has_linear_layers())
     LLMGDNChunkScratch gdn_sc;
+    LLMGDNChunkFwdCache gdn_fwd_cache;
+    std::vector<int> gdn_layer_cache_idx;
+    int gdn_cached_layers = 0;
     int last_lin_layer = -1;
     llm_t* d_gdn_in_all = nullptr;   // (N, in_all_dim) [d_qkv_pre | d_z | d_ba]
     llm_t* d_gdn_conv_out = nullptr; // (N, conv_dim)
@@ -960,6 +963,36 @@ struct LLMModel {
             act_alloc.reg(&lora_dtmp, N * 7 * lora_cfg.rank);
         }
         act_alloc.allocate(true);
+
+        // T2: Auto-budget per-layer GDN chunk forward cache into spare VRAM (eliminates backward GDN recompute!)
+        gdn_layer_cache_idx.assign((size_t)L, -1);
+        gdn_cached_layers = 0;
+        if (cfg.has_linear_layers() && stored_layers > 0 && keep_layers_arg != 0) {
+            std::vector<int> eligible;
+            for (int l = 0; l < stored_layers; l++) {
+                if (cfg.is_linear_layer(l) && l != last_lin_layer) eligible.push_back(l);
+            }
+            if (!eligible.empty()) {
+                size_t free_vram = 0, total_vram = 0;
+                cudaMemGetInfo(&free_vram, &total_vram);
+                size_t opt_est_bytes = lora_cfg.enabled()
+                    ? (lora_param_alloc.total_bytes * (LLM_USE_BF16 ? 6ull : 3ull))
+                    : (param_alloc.total_bytes * (LLM_USE_BF16 ? 6ull : 3ull));
+                size_t safety_bytes = 2200ull * 1024ull * 1024ull;
+                size_t overhead = opt_est_bytes + safety_bytes + extra_reserve_bytes;
+                size_t avail = (free_vram > overhead) ? (free_vram - overhead) : 0;
+                size_t slot_bytes = LLMGDNChunkFwdCache::bytes_per_slot(B, T, nv, dk, dv);
+                int n_fit = (slot_bytes > 0) ? (int)(avail / slot_bytes) : 0;
+                if (n_fit > (int)eligible.size()) n_fit = (int)eligible.size();
+                if (n_fit > 0) {
+                    gdn_fwd_cache.init(n_fit, B, T, nv, dk, dv);
+                    for (int i = 0; i < n_fit; i++) {
+                        gdn_layer_cache_idx[(size_t)eligible[(size_t)i]] = i;
+                    }
+                    gdn_cached_layers = n_fit;
+                }
+            }
+        }
     }
 
     void zero_grads(cudaStream_t stream) {
@@ -1637,9 +1670,16 @@ struct LLMModel {
         for (int l = 0; l < L; l++) {
             int slot = (l < stored_layers) ? l : stored_layers;
             const LLMNF4Weight* next_q = (async_nf4 && l + 1 < L) ? &layer_first_q(l + 1) : nullptr;
+            bool gdn_cached = cfg.is_linear_layer(l) && l < (int)gdn_layer_cache_idx.size() && gdn_layer_cache_idx[l] >= 0;
+            if (cfg.is_linear_layer(l)) {
+                if (gdn_cached) gdn_sc.bind_fwd(gdn_fwd_cache.slots[(size_t)gdn_layer_cache_idx[l]]);
+                else            gdn_sc.restore_default_fwd();
+            }
+            bool save_ckpt = (gdn_cached || l == last_lin_layer) && !bypass_lora;
             layer_forward(l, x_in[l], x_in[l + 1], acts[slot], B, T, stream, doc_ids_d, pos_ids_d,
-                async_nf4, next_q, l == last_lin_layer);
+                async_nf4, next_q, save_ckpt);
         }
+        if (cfg.has_linear_layers()) gdn_sc.restore_default_fwd();
 
         launch_llm_rmsnorm_fwd(h_final, inv_rms_final, x_in[L], final_norm, N, H, cfg.rms_norm_eps, stream, cfg.norm_add_one);
     }
@@ -1707,6 +1747,7 @@ struct LLMModel {
             // Layer L-1 already sits in acts[stored_layers] from layers_forward -> skip recompute for l == L-1!
             bool need_recompute = (l >= stored_layers && l < L - 1);
             if (need_recompute) {
+                if (cfg.has_linear_layers()) gdn_sc.restore_default_fwd();
                 layer_forward(l, x_in[l], tmp_h, a, B, T, stream, doc_ids_d, pos_ids_d, false, nullptr, true);
                 // After layer_forward with async_nf4, q_dequant_buf[1] ALREADY holds w.q_down!
             }
@@ -1774,8 +1815,14 @@ struct LLMModel {
                         lora_grads[l].A_out, lora_grads[l].B_out, d_gdn_o_normed, dtmp_o, N, H, val_dim, H, 0, true, stream);
                 }
 
-                // 2. Refresh shared GDN chunk forward intermediates & S_ckpt (SKIP if already live from recompute or last_lin_layer!)
-                if (!need_recompute && l != last_lin_layer) {
+                // 2. Bind cached GDN forward state if stored (0 recompute!), else refresh shared scratch
+                bool gdn_cached = (!need_recompute) && l < (int)gdn_layer_cache_idx.size() && gdn_layer_cache_idx[l] >= 0;
+                if (gdn_cached) {
+                    gdn_sc.bind_fwd(gdn_fwd_cache.slots[(size_t)gdn_layer_cache_idx[l]]);
+                } else {
+                    gdn_sc.restore_default_fwd();
+                }
+                if (!gdn_cached && !need_recompute && l != last_lin_layer) {
                     launch_llm_gdn_chunk_fwd(be, gdn_sc, a.gdn_conv_out, gdn_ba_ptr, w.gdn_A_log, w.gdn_dt_bias,
                         doc_ids_d, B, T, nk, nv, dk, dv, true, nullptr, stream, in_all_dim);
                 }
@@ -1936,6 +1983,7 @@ struct LLMModel {
         }
 
         // Embedding backward directly into FP32 d_embed_f32 (tied d_lm_head already accumulated into d_embed_f32!)
+        if (cfg.has_linear_layers()) gdn_sc.restore_default_fwd();
         if (d_embed_f32) {
             llm_embed_bwd_f32_kernel<<<llm_grid((long)N * H), LLM_BLOCK_SIZE, 0, stream>>>(
                 d_embed_f32, grad_buf[ping], tokens_d, N, H);
@@ -1994,6 +2042,7 @@ struct LLMModel {
         }
         if (dq_stream) { cudaStreamDestroy(dq_stream); dq_stream = nullptr; }
         if (fp8_merge_scratch) { cudaFree(fp8_merge_scratch); fp8_merge_scratch = nullptr; fp8_merge_scratch_elems = 0; }
+        gdn_fwd_cache.free_all();
         gdn_sc.free_all();
         fp8_ctx.free_all();
         fp8_w_alloc.free_all();

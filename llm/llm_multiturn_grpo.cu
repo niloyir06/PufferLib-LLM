@@ -757,8 +757,9 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
     cudaMemGetInfo(&free_vram, &total_vram);
     double used_gb = (double)(total_vram - free_vram) / (1024.0 * 1024.0 * 1024.0);
     const char* mode_str = use_qlora ? "QLoRA-NF4" : (m.is_fp8_lora ? (m.fp8_ctx.hw_fp8 ? "FP8-LoRA(hw)" : "FP8-LoRA(qdq)") : (lc.enabled() ? "LoRA" : "Full"));
-    printf("[MT-GRPO/%s] model=%s | mode=%s(r=%d) | keep=%d/%d | T_max=%d turn_tok=%d | levels=%d | prompts=%d x G=%d (B_ro=%d, K_ro=%d, B_tr=%d, ep=%d, kl=%.3f, rmode=%d, think=%d) | trainable=%.2fM | VRAM=%.2f GB\n",
+    printf("[MT-GRPO/%s] model=%s | mode=%s(r=%d) | keep=%d/%d gdn_cache=%d/%d | T_max=%d turn_tok=%d | levels=%d | prompts=%d x G=%d (B_ro=%d, K_ro=%d, B_tr=%d, ep=%d, kl=%.3f, rmode=%d, think=%d) | trainable=%.2fM | VRAM=%.2f GB\n",
         mc.env_name, model_path, mode_str, lc.rank, m.stored_layers, cfg.num_layers,
+        m.gdn_cached_layers + (m.last_lin_layer >= 0 ? 1 : 0), cfg.num_linear_layers(),
         T_max, mc.max_turn_tokens, env.num_tasks(),
         gc.prompts_per_step, gc.group_size, B_ro, K_ro, B_tr, gc.grpo_epochs, gc.kl_coef,
         mc.reward_mode, mc.thinking, (double)trainable / 1e6, used_gb);
