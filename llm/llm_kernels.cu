@@ -939,6 +939,8 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_fwd_kernel(
     __shared__ __nv_bfloat16 s_K[16 * S_LD];
     __shared__ __nv_bfloat16 s_V[16 * S_LD];
     __shared__ int s_doc[16];
+    __shared__ int s_blk_dmin, s_blk_dmax;
+    __shared__ int s_overlap[2];
 
     int n_tiles = (T + 15) >> 4;
     int n_qgroups = (n_tiles + WARPS - 1) / WARPS;
@@ -991,11 +993,45 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_fwd_kernel(
     float m0 = -1e30f, m8 = -1e30f;
     float l0 = 0.0f, l8 = 0.0f;
 
-    int blk_q_max = min(T - 1, (qg * WARPS + WARPS) * 16 - 1);
+    int blk_q_start = qg * WARPS * 16;
+    int blk_q_max = min(T - 1, blk_q_start + WARPS * 16 - 1);
     int max_kv_tile = min(n_tiles - 1, blk_q_max >> 4);
 
-    for (int j = 0; j <= max_kv_tile; j++) {
+    // T3: Exact doc-range computation so cross-document & padding KV tiles are skipped before HBM load!
+    if (doc_b != nullptr) {
+        if (tid == 0) {
+            int dmin = 0x7fffffff, dmax = -1;
+            for (int q = blk_q_start; q <= blk_q_max; q++) {
+                int dq = doc_b[q];
+                if (dq >= 0) {
+                    if (dq < dmin) dmin = dq;
+                    if (dq > dmax) dmax = dq;
+                }
+            }
+            s_blk_dmin = dmin;
+            s_blk_dmax = dmax;
+        }
+        __syncthreads();
+    }
+    int blk_dmin = (doc_b != nullptr) ? s_blk_dmin : 0;
+    int blk_dmax = (doc_b != nullptr) ? s_blk_dmax : 0;
+    int j_end = (blk_dmax < 0) ? -1 : max_kv_tile;
+
+    for (int j = 0; j <= j_end; j++) {
         int k_start = j * 16;
+        if (doc_b != nullptr) {
+            if (warp == 0) {
+                int ki = k_start + lane;
+                int dk = (lane < 16 && ki < T) ? doc_b[ki] : -1;
+                if (lane < 16) s_doc[lane] = dk;
+                unsigned mask = __ballot_sync(0xffffffff, lane < 16 && dk >= blk_dmin && dk <= blk_dmax);
+                if (lane == 0) s_overlap[j & 1] = (mask != 0) ? 1 : 0;
+            }
+            __syncthreads();
+            if (!s_overlap[j & 1]) continue;
+        } else if (tid < 16) {
+            s_doc[tid] = (k_start + tid < T) ? 0 : -1;
+        }
         constexpr int PAIRS_PER_TILE = 16 * (D_PAD / 2);
         #pragma unroll
         for (int idx = tid; idx < PAIRS_PER_TILE; idx += WARPS * 32) {
@@ -1003,10 +1039,6 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_fwd_kernel(
             int kc = (idx % (D_PAD / 2)) * 2;
             *(unsigned*)&s_K[kr * S_LD + kc] = llm_fa_ld_b2_safe(K_bh, d, k_start + kr, kc, T, d);
             *(unsigned*)&s_V[kr * S_LD + kc] = llm_fa_ld_b2_safe(V_bh, d, k_start + kr, kc, T, d);
-        }
-        if (tid < 16) {
-            int ki = k_start + tid;
-            s_doc[tid] = (ki < T) ? (doc_b ? doc_b[ki] : 0) : -1;
         }
         __syncthreads();
 
@@ -1141,6 +1173,8 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_bwd_dkv_kernel(
     __shared__ float s_lse[16];
     __shared__ float s_D[16];
     __shared__ int s_doc[16];
+    __shared__ int s_kv_dmin, s_kv_dmax;
+    __shared__ int s_overlap[2];
 
     int n_tiles = (T + 15) >> 4;
     int n_kgroups = (n_tiles + WARPS - 1) / WARPS;
@@ -1208,7 +1242,28 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_bwd_dkv_kernel(
         dv_acc[nc][2] = 0.0f; dv_acc[nc][3] = 0.0f;
     }
 
-    for (int g = 0; g < group; g++) {
+    if (doc_b != nullptr) {
+        if (tid == 0) {
+            int dmin = 0x7fffffff, dmax = -1;
+            int k_lo = kg * WARPS * 16;
+            int k_hi = min(T, k_lo + WARPS * 16);
+            for (int k = k_lo; k < k_hi; k++) {
+                int dk = doc_b[k];
+                if (dk >= 0) {
+                    if (dk < dmin) dmin = dk;
+                    if (dk > dmax) dmax = dk;
+                }
+            }
+            s_kv_dmin = dmin;
+            s_kv_dmax = dmax;
+        }
+        __syncthreads();
+    }
+    int kv_dmin = (doc_b != nullptr) ? s_kv_dmin : 0;
+    int kv_dmax = (doc_b != nullptr) ? s_kv_dmax : 0;
+
+    int g_end = (kv_dmax < 0) ? 0 : group;
+    for (int g = 0; g < g_end; g++) {
         int h = kvh * group + g;
         int bh = b * nh + h;
         const __nv_bfloat16* Q_bh = Q + (long)bh * T * d;
@@ -1218,6 +1273,19 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_bwd_dkv_kernel(
 
         for (int i = kg * WARPS; i < n_tiles; i++) {
             int q_start = i * 16;
+            if (doc_b != nullptr) {
+                if (warp == 0) {
+                    int qi = q_start + lane;
+                    int dq = (lane < 16 && qi < T) ? doc_b[qi] : -1;
+                    if (lane < 16) s_doc[lane] = dq;
+                    unsigned mask = __ballot_sync(0xffffffff, lane < 16 && dq >= kv_dmin && dq <= kv_dmax);
+                    if (lane == 0) s_overlap[i & 1] = (mask != 0) ? 1 : 0;
+                }
+                __syncthreads();
+                if (!s_overlap[i & 1]) continue;
+            } else if (tid < 16) {
+                s_doc[tid] = (q_start + tid < T) ? 0 : -1;
+            }
             constexpr int PAIRS_PER_TILE = 16 * (D_PAD / 2);
             #pragma unroll
             for (int idx = tid; idx < PAIRS_PER_TILE; idx += WARPS * 32) {
@@ -1230,7 +1298,6 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_bwd_dkv_kernel(
                 int qi = q_start + tid;
                 s_lse[tid] = (qi < T) ? lse_bh[qi] : 0.0f;
                 s_D[tid] = (qi < T) ? D_bh[qi] : 0.0f;
-                s_doc[tid] = (qi < T) ? (doc_b ? doc_b[qi] : 0) : -1;
             }
             __syncthreads();
 
@@ -1366,6 +1433,8 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_bwd_dq_kernel(
     __shared__ __nv_bfloat16 s_Qown[Q_IN_SMEM ? (WARPS * 16 * S_LD) : 1];
     __shared__ __nv_bfloat16 s_dOown[Q_IN_SMEM ? (WARPS * 16 * S_LD) : 1];
     __shared__ int s_doc[16];
+    __shared__ int s_blk_dmin, s_blk_dmax;
+    __shared__ int s_overlap[2];
 
     int n_tiles = (T + 15) >> 4;
     int n_qgroups = (n_tiles + WARPS - 1) / WARPS;
@@ -1441,11 +1510,45 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_bwd_dq_kernel(
         dq_acc[nc][2] = 0.0f; dq_acc[nc][3] = 0.0f;
     }
 
-    int blk_q_max = min(T - 1, (qg * WARPS + WARPS) * 16 - 1);
+    int blk_q_start = qg * WARPS * 16;
+    int blk_q_max = min(T - 1, blk_q_start + WARPS * 16 - 1);
     int max_kv_tile = min(n_tiles - 1, blk_q_max >> 4);
 
-    for (int j = 0; j <= max_kv_tile; j++) {
+    // T3: Exact doc-range computation so cross-document & padding KV tiles are skipped before HBM load!
+    if (doc_b != nullptr) {
+        if (tid == 0) {
+            int dmin = 0x7fffffff, dmax = -1;
+            for (int q = blk_q_start; q <= blk_q_max; q++) {
+                int dq = doc_b[q];
+                if (dq >= 0) {
+                    if (dq < dmin) dmin = dq;
+                    if (dq > dmax) dmax = dq;
+                }
+            }
+            s_blk_dmin = dmin;
+            s_blk_dmax = dmax;
+        }
+        __syncthreads();
+    }
+    int blk_dmin = (doc_b != nullptr) ? s_blk_dmin : 0;
+    int blk_dmax = (doc_b != nullptr) ? s_blk_dmax : 0;
+    int j_end = (blk_dmax < 0) ? -1 : max_kv_tile;
+
+    for (int j = 0; j <= j_end; j++) {
         int k_start = j * 16;
+        if (doc_b != nullptr) {
+            if (warp == 0) {
+                int ki = k_start + lane;
+                int dk = (lane < 16 && ki < T) ? doc_b[ki] : -1;
+                if (lane < 16) s_doc[lane] = dk;
+                unsigned mask = __ballot_sync(0xffffffff, lane < 16 && dk >= blk_dmin && dk <= blk_dmax);
+                if (lane == 0) s_overlap[j & 1] = (mask != 0) ? 1 : 0;
+            }
+            __syncthreads();
+            if (!s_overlap[j & 1]) continue;
+        } else if (tid < 16) {
+            s_doc[tid] = (k_start + tid < T) ? 0 : -1;
+        }
         constexpr int PAIRS_PER_TILE = 16 * (D_PAD / 2);
         #pragma unroll
         for (int idx = tid; idx < PAIRS_PER_TILE; idx += WARPS * 32) {
@@ -1453,10 +1556,6 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_bwd_dq_kernel(
             int kc = (idx % (D_PAD / 2)) * 2;
             *(unsigned*)&s_K[kr * S_LD + kc] = llm_fa_ld_b2_safe(K_bh, d, k_start + kr, kc, T, d);
             *(unsigned*)&s_V[kr * S_LD + kc] = llm_fa_ld_b2_safe(V_bh, d, k_start + kr, kc, T, d);
-        }
-        if (tid < 16) {
-            int ki = k_start + tid;
-            s_doc[tid] = (ki < T) ? (doc_b ? doc_b[ki] : 0) : -1;
         }
         __syncthreads();
 
@@ -1574,6 +1673,8 @@ __global__ void __launch_bounds__(64) llm_flash_attn_bwd_dkv_d256_kernel(
     __shared__ float s_lse[16];
     __shared__ float s_D[16];
     __shared__ int s_doc[16];
+    __shared__ int s_kv_dmin, s_kv_dmax;
+    __shared__ int s_overlap[2];
 
     int n_tiles = (T + 15) >> 4;
     int kv_tile = blockIdx.x % n_tiles;
@@ -1610,6 +1711,25 @@ __global__ void __launch_bounds__(64) llm_flash_attn_bwd_dkv_d256_kernel(
     int dk0 = (k0 < T) ? (doc_b ? doc_b[k0] : 0) : -1;
     int dk8 = (k8 < T) ? (doc_b ? doc_b[k8] : 0) : -1;
 
+    if (doc_b != nullptr) {
+        if (tid == 0) {
+            int dmin = 0x7fffffff, dmax = -1;
+            int kend = min(T, k_start + 16);
+            for (int k = k_start; k < kend; k++) {
+                int dk = doc_b[k];
+                if (dk >= 0) {
+                    if (dk < dmin) dmin = dk;
+                    if (dk > dmax) dmax = dk;
+                }
+            }
+            s_kv_dmin = dmin;
+            s_kv_dmax = dmax;
+        }
+        __syncthreads();
+    }
+    int kv_dmin = (doc_b != nullptr) ? s_kv_dmin : 0;
+    int kv_dmax = (doc_b != nullptr) ? s_kv_dmax : 0;
+
     float dk_acc[HALF_COLS][4], dv_acc[HALF_COLS][4];
     #pragma unroll
     for (int nc = 0; nc < HALF_COLS; nc++) {
@@ -1618,7 +1738,8 @@ __global__ void __launch_bounds__(64) llm_flash_attn_bwd_dkv_d256_kernel(
     }
 
     int col_base = warp * 128;
-    for (int g = 0; g < group; g++) {
+    int g_end = (kv_dmax < 0) ? 0 : group;
+    for (int g = 0; g < g_end; g++) {
         int h = kvh * group + g;
         int bh = b * nh + h;
         const __nv_bfloat16* Q_bh = Q + (long)bh * T * d;
@@ -1628,6 +1749,19 @@ __global__ void __launch_bounds__(64) llm_flash_attn_bwd_dkv_d256_kernel(
 
         for (int i = kv_tile; i < n_tiles; i++) {
             int q_start = i * 16;
+            if (doc_b != nullptr) {
+                if (warp == 0) {
+                    int qi = q_start + lane;
+                    int dq = (lane < 16 && qi < T) ? doc_b[qi] : -1;
+                    if (lane < 16) s_doc[lane] = dq;
+                    unsigned mask = __ballot_sync(0xffffffff, lane < 16 && dq >= kv_dmin && dq <= kv_dmax);
+                    if (lane == 0) s_overlap[i & 1] = (mask != 0) ? 1 : 0;
+                }
+                __syncthreads();
+                if (!s_overlap[i & 1]) continue;
+            } else if (tid < 16) {
+                s_doc[tid] = (q_start + tid < T) ? 0 : -1;
+            }
             #pragma unroll
             for (int idx = tid; idx < PAIRS_PER_TILE; idx += 64) {
                 int qr = idx >> 7;
@@ -1639,7 +1773,6 @@ __global__ void __launch_bounds__(64) llm_flash_attn_bwd_dkv_d256_kernel(
                 int qi = q_start + tid;
                 s_lse[tid] = (qi < T) ? lse_bh[qi] : 0.0f;
                 s_D[tid] = (qi < T) ? D_bh[qi] : 0.0f;
-                s_doc[tid] = (qi < T) ? (doc_b ? doc_b[qi] : 0) : -1;
             }
             __syncthreads();
 
@@ -1790,6 +1923,8 @@ __global__ void __launch_bounds__(64) llm_flash_attn_bwd_dq_d256_kernel(
     __shared__ float s_s[32 * 8];
     __shared__ float s_dp[32 * 8];
     __shared__ int s_doc[16];
+    __shared__ int s_q_dmin, s_q_dmax;
+    __shared__ int s_overlap[2];
 
     int n_tiles = (T + 15) >> 4;
     int q_tile = blockIdx.x % n_tiles;
@@ -1835,6 +1970,25 @@ __global__ void __launch_bounds__(64) llm_flash_attn_bwd_dq_d256_kernel(
     float D0 = (q0 < T) ? D_bh[q0] : 0.0f;
     float D8 = (q8 < T) ? D_bh[q8] : 0.0f;
 
+    if (doc_b != nullptr) {
+        if (tid == 0) {
+            int dmin = 0x7fffffff, dmax = -1;
+            int qend = min(T, q_start + 16);
+            for (int q = q_start; q < qend; q++) {
+                int dq = doc_b[q];
+                if (dq >= 0) {
+                    if (dq < dmin) dmin = dq;
+                    if (dq > dmax) dmax = dq;
+                }
+            }
+            s_q_dmin = dmin;
+            s_q_dmax = dmax;
+        }
+        __syncthreads();
+    }
+    int q_dmin = (doc_b != nullptr) ? s_q_dmin : 0;
+    int q_dmax = (doc_b != nullptr) ? s_q_dmax : 0;
+
     float dq_acc[HALF_COLS][4];
     #pragma unroll
     for (int nc = 0; nc < HALF_COLS; nc++) {
@@ -1842,18 +1996,28 @@ __global__ void __launch_bounds__(64) llm_flash_attn_bwd_dq_d256_kernel(
     }
 
     int col_base = warp * 128;
-    for (int j = 0; j <= q_tile; j++) {
+    int j_end = (q_dmax < 0) ? -1 : q_tile;
+    for (int j = 0; j <= j_end; j++) {
         int k_start = j * 16;
+        if (doc_b != nullptr) {
+            if (warp == 0) {
+                int ki = k_start + lane;
+                int dk = (lane < 16 && ki < T) ? doc_b[ki] : -1;
+                if (lane < 16) s_doc[lane] = dk;
+                unsigned mask = __ballot_sync(0xffffffff, lane < 16 && dk >= q_dmin && dk <= q_dmax);
+                if (lane == 0) s_overlap[j & 1] = (mask != 0) ? 1 : 0;
+            }
+            __syncthreads();
+            if (!s_overlap[j & 1]) continue;
+        } else if (tid < 16) {
+            s_doc[tid] = (k_start + tid < T) ? 0 : -1;
+        }
         #pragma unroll
         for (int idx = tid; idx < PAIRS_PER_TILE; idx += 64) {
             int kr = idx >> 7;
             int kc = (idx & 127) << 1;
             *(unsigned*)&s_K[kr * S_LD + kc] = llm_fa_ld_b2_safe(K_bh, d, k_start + kr, kc, T, d);
             *(unsigned*)&s_V[kr * S_LD + kc] = llm_fa_ld_b2_safe(V_bh, d, k_start + kr, kc, T, d);
-        }
-        if (tid < 16) {
-            int ki = k_start + tid;
-            s_doc[tid] = (ki < T) ? (doc_b ? doc_b[ki] : 0) : -1;
         }
         __syncthreads();
 

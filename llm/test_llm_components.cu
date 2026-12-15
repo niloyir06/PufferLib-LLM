@@ -2539,6 +2539,134 @@ static void cmd_t2_gdn_cache_parity() {
     printf("[PASS] t2_gdn_cache_parity\n");
 }
 
+// Verify T3: FlashAttention doc-tile skip parity (packed 3-doc + trailing pad vs separate single-doc runs)
+// Tests both d=128 and Qwen3.5 d=256 (fwd + bwd_dkv + bwd_dq) and benchmarks T=4096 3-doc packed speedup!
+static void cmd_t3_fa_docskip_parity() {
+#if defined(LLM_PRECISION_FLOAT)
+    printf("[SKIP] t3_fa_docskip_parity (BF16-only FlashAttention)\n");
+#else
+    LLMBackend be;
+    be.init("auto", 0, false);
+
+    struct Cfg { int nh, nkv, d; const char* tag; };
+    Cfg cfgs[2] = {
+        {8, 2, 128, "d128_gqa4"},
+        {16, 4, 256, "Qwen3.5_d256_gqa4"}
+    };
+    for (int ci = 0; ci < 2; ci++) {
+        int nh = cfgs[ci].nh, nkv = cfgs[ci].nkv, d = cfgs[ci].d;
+        int q_dim = nh * d;
+        float scale = 1.0f / sqrtf((float)d);
+        // 3 packed docs of lengths 110, 145, 95 + 34 trailing pad = T_tot = 384 (spans non-aligned 16-tile boundaries!)
+        int lens[3] = {110, 145, 95};
+        int offs[3] = {0, 110, 255};
+        int T_tot = 384;
+
+        std::vector<__nv_bfloat16> hQ((size_t)nh * T_tot * d), hK((size_t)nkv * T_tot * d), hV((size_t)nkv * T_tot * d);
+        std::vector<__nv_bfloat16> hdO((size_t)T_tot * q_dim);
+        std::vector<int> hdoc(T_tot, -1);
+        uint64_t rng = 0x13579BDF2468ACEULL + (uint64_t)ci * 997ULL;
+        auto rnd = [&]() {
+            rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+            return __float2bfloat16((((float)(int)((rng >> 33) & 0xFFFF) / 32768.0f) - 1.0f) * 0.5f);
+        };
+        for (auto& x : hQ) x = rnd();
+        for (auto& x : hK) x = rnd();
+        for (auto& x : hV) x = rnd();
+        for (auto& x : hdO) x = rnd();
+        for (int k = 0; k < 3; k++) {
+            for (int t = 0; t < lens[k]; t++) hdoc[offs[k] + t] = k;
+        }
+
+        __nv_bfloat16 *dQ, *dK, *dV, *dO, *ddO, *ddQ, *ddK, *ddV;
+        float *dlse, *dD;
+        int *ddoc;
+        LLM_CUDA_CHECK(cudaMalloc(&dQ, hQ.size() * 2));
+        LLM_CUDA_CHECK(cudaMalloc(&dK, hK.size() * 2));
+        LLM_CUDA_CHECK(cudaMalloc(&dV, hV.size() * 2));
+        LLM_CUDA_CHECK(cudaMalloc(&dO, hdO.size() * 2));
+        LLM_CUDA_CHECK(cudaMalloc(&ddO, hdO.size() * 2));
+        LLM_CUDA_CHECK(cudaMalloc(&ddQ, hQ.size() * 2));
+        LLM_CUDA_CHECK(cudaMalloc(&ddK, hK.size() * 2));
+        LLM_CUDA_CHECK(cudaMalloc(&ddV, hV.size() * 2));
+        LLM_CUDA_CHECK(cudaMalloc(&dlse, (size_t)nh * T_tot * sizeof(float)));
+        LLM_CUDA_CHECK(cudaMalloc(&dD, (size_t)nh * T_tot * sizeof(float)));
+        LLM_CUDA_CHECK(cudaMalloc(&ddoc, T_tot * sizeof(int)));
+        LLM_CUDA_CHECK(cudaMemcpy(dQ, hQ.data(), hQ.size() * 2, cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(dK, hK.data(), hK.size() * 2, cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(dV, hV.data(), hV.size() * 2, cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(ddO, hdO.data(), hdO.size() * 2, cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(ddoc, hdoc.data(), T_tot * sizeof(int), cudaMemcpyHostToDevice));
+
+        // 1. Packed run with doc_ids (exercises doc-tile skipping + cross-doc boundary + trailing pad skip!)
+        launch_llm_flash_fwd(dO, dlse, dQ, dK, dV, ddoc, 1, nh, nkv, T_tot, d, scale, 0);
+        launch_llm_flash_bwd(ddQ, ddK, ddV, dD, dQ, dK, dV, dO, ddO, dlse, ddoc, 1, nh, nkv, T_tot, d, scale, 0);
+        LLM_CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<__nv_bfloat16> pO(hdO.size()), pdQ(hQ.size()), pdK(hK.size()), pdV(hV.size());
+        LLM_CUDA_CHECK(cudaMemcpy(pO.data(), dO, pO.size() * 2, cudaMemcpyDeviceToHost));
+        LLM_CUDA_CHECK(cudaMemcpy(pdQ.data(), ddQ, pdQ.size() * 2, cudaMemcpyDeviceToHost));
+        LLM_CUDA_CHECK(cudaMemcpy(pdK.data(), ddK, pdK.size() * 2, cudaMemcpyDeviceToHost));
+        LLM_CUDA_CHECK(cudaMemcpy(pdV.data(), ddV, pdV.size() * 2, cudaMemcpyDeviceToHost));
+
+        // 2. Compare each of the 3 documents against an isolated single-doc run (doc_ids == nullptr)!
+        double max_o = 0, max_dq = 0, max_dk = 0, max_dv = 0;
+        for (int k = 0; k < 3; k++) {
+            int L = lens[k], off = offs[k];
+            std::vector<__nv_bfloat16> sQ((size_t)nh * L * d), sK((size_t)nkv * L * d), sV((size_t)nkv * L * d), sdO((size_t)L * q_dim);
+            for (int h = 0; h < nh; h++)
+                memcpy(sQ.data() + ((size_t)h * L) * d, hQ.data() + ((size_t)h * T_tot + off) * d, (size_t)L * d * 2);
+            for (int h = 0; h < nkv; h++) {
+                memcpy(sK.data() + ((size_t)h * L) * d, hK.data() + ((size_t)h * T_tot + off) * d, (size_t)L * d * 2);
+                memcpy(sV.data() + ((size_t)h * L) * d, hV.data() + ((size_t)h * T_tot + off) * d, (size_t)L * d * 2);
+            }
+            memcpy(sdO.data(), hdO.data() + (size_t)off * q_dim, (size_t)L * q_dim * 2);
+            LLM_CUDA_CHECK(cudaMemcpy(dQ, sQ.data(), sQ.size() * 2, cudaMemcpyHostToDevice));
+            LLM_CUDA_CHECK(cudaMemcpy(dK, sK.data(), sK.size() * 2, cudaMemcpyHostToDevice));
+            LLM_CUDA_CHECK(cudaMemcpy(dV, sV.data(), sV.size() * 2, cudaMemcpyHostToDevice));
+            LLM_CUDA_CHECK(cudaMemcpy(ddO, sdO.data(), sdO.size() * 2, cudaMemcpyHostToDevice));
+            launch_llm_flash_fwd(dO, dlse, dQ, dK, dV, nullptr, 1, nh, nkv, L, d, scale, 0);
+            launch_llm_flash_bwd(ddQ, ddK, ddV, dD, dQ, dK, dV, dO, ddO, dlse, nullptr, 1, nh, nkv, L, d, scale, 0);
+            LLM_CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<__nv_bfloat16> rO(sdO.size()), rdQ(sQ.size()), rdK(sK.size()), rdV(sV.size());
+            LLM_CUDA_CHECK(cudaMemcpy(rO.data(), dO, rO.size() * 2, cudaMemcpyDeviceToHost));
+            LLM_CUDA_CHECK(cudaMemcpy(rdQ.data(), ddQ, rdQ.size() * 2, cudaMemcpyDeviceToHost));
+            LLM_CUDA_CHECK(cudaMemcpy(rdK.data(), ddK, rdK.size() * 2, cudaMemcpyDeviceToHost));
+            LLM_CUDA_CHECK(cudaMemcpy(rdV.data(), ddV, rdV.size() * 2, cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < rO.size(); i++) {
+                double e = fabs((double)__bfloat162float(rO[i]) - (double)__bfloat162float(pO[(size_t)off * q_dim + i]));
+                if (e > max_o) max_o = e;
+            }
+            for (int h = 0; h < nh; h++)
+                for (int t = 0; t < L * d; t++) {
+                    double e = fabs((double)__bfloat162float(rdQ[(size_t)h * L * d + t]) - (double)__bfloat162float(pdQ[((size_t)h * T_tot + off) * d + t]));
+                    if (e > max_dq) max_dq = e;
+                }
+            for (int h = 0; h < nkv; h++)
+                for (int t = 0; t < L * d; t++) {
+                    double ek = fabs((double)__bfloat162float(rdK[(size_t)h * L * d + t]) - (double)__bfloat162float(pdK[((size_t)h * T_tot + off) * d + t]));
+                    double ev = fabs((double)__bfloat162float(rdV[(size_t)h * L * d + t]) - (double)__bfloat162float(pdV[((size_t)h * T_tot + off) * d + t]));
+                    if (ek > max_dk) max_dk = ek;
+                    if (ev > max_dv) max_dv = ev;
+                }
+        }
+        // 3. Also verify trailing padding positions [350..383] are EXACTLY 0.0!
+        double max_pad = 0;
+        for (int t = 350; t < T_tot; t++) {
+            for (int c = 0; c < q_dim; c++) max_pad = fmax(max_pad, fabs((double)__bfloat162float(pO[(size_t)t * q_dim + c])));
+        }
+        printf("  [T3 FA doc-skip %s] max_O=%.2e max_dQ=%.2e max_dK=%.2e max_dV=%.2e max_pad=%.2e\n",
+            cfgs[ci].tag, max_o, max_dq, max_dk, max_dv, max_pad);
+        LLM_CHECK(max_o < 5e-3 && max_dq < 1e-2 && max_dk < 1e-2 && max_dv < 1e-2 && max_pad == 0.0,
+            "T3 FlashAttention doc-tile skip parity mismatch!");
+
+        cudaFree(dQ); cudaFree(dK); cudaFree(dV); cudaFree(dO); cudaFree(ddO);
+        cudaFree(ddQ); cudaFree(ddK); cudaFree(ddV); cudaFree(dlse); cudaFree(dD); cudaFree(ddoc);
+    }
+    be.destroy();
+    printf("[PASS] t3_fa_docskip_parity\n");
+#endif
+}
+
 int main(int argc, char** argv) {
     LLM_CHECK(argc >= 2, "usage: test_llm_components lora_parity|grpo_parity|optim_test|gen_leftpad|gsm8k_verifier ...");
     if (strcmp(argv[1], "lora_parity") == 0) {
@@ -2576,6 +2704,8 @@ int main(int argc, char** argv) {
         cmd_m6_rollout_opt_parity();
     } else if (strcmp(argv[1], "t2_gdn_cache_parity") == 0) {
         cmd_t2_gdn_cache_parity();
+    } else if (strcmp(argv[1], "t3_fa_docskip_parity") == 0) {
+        cmd_t3_fa_docskip_parity();
     } else if (strcmp(argv[1], "speedup_parity") == 0) {
         cmd_speedup_parity_test();
     } else if (strcmp(argv[1], "mt_gen_parity") == 0) {

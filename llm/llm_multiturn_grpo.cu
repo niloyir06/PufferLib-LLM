@@ -731,7 +731,29 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
         + ((use_kl && !lc.enabled()) ? m.param_alloc.total_bytes : 0ull)
         + fp8_est
         + 1024ull * 1024ull * 1024ull;
-    m.init_train(B_tr, T_max, tc.ce_chunk_tokens, tc.grad_checkpoint != 0, !lc.enabled(),
+
+    // T3: Auto-select wider varlen packing bin T_train = 2 * T_max (up to 4096) ONLY when VRAM fits
+    // BOTH full activation keep=L AND full GDN chunk forward cache (all linear layers) + headroom!
+    // On 80GB+ GPUs (H100/B300), this halves microbatches with zero recomputation; on 48GB L40S, keeps 2048 + 24/24 GDN cache!
+    int T_train = T_max;
+    if (const char* env_tp = getenv("PUFLLM_TRAIN_PACK_T")) {
+        int v = atoi(env_tp);
+        if (v >= T_max && (v % 64) == 0) T_train = v;
+    } else if (B_tr == 1 && T_max <= 2048 && B_ro >= 8 && tc.keep_layers == -1) {
+        int cand_T = T_max * 2;
+        if (cand_T > 4096) cand_T = 4096;
+        size_t free_v = 0, tot_v = 0;
+        cudaMemGetInfo(&free_v, &tot_v);
+        size_t N2 = (size_t)B_tr * cand_T;
+        size_t est_act2 = (size_t)cfg.num_layers * (N2 * ((size_t)cfg.hidden_size * 3 + (size_t)cfg.intermediate_size * 3 + (size_t)cfg.lin_in_all_dim() * 2 + (size_t)cfg.qkv_dim()) * sizeof(llm_t));
+        size_t n_lin = (size_t)cfg.num_linear_layers();
+        size_t est_gdn_sc2 = cfg.has_linear_layers()
+            ? (LLMGDNChunkFwdCache::bytes_per_slot(B_tr, cand_T, cfg.lin_num_v_heads, cfg.lin_head_k_dim, cfg.lin_head_v_dim) * (n_lin + 2ull)) : 0ull;
+        size_t est_opt = lc.enabled() ? (m.lora_param_alloc.total_bytes * 6ull) : (m.param_alloc.total_bytes * 6ull);
+        size_t need2 = est_act2 + est_gdn_sc2 + est_opt + gen_kv_est + 4096ull * 1024ull * 1024ull;
+        if (free_v > need2) T_train = cand_T;
+    }
+    m.init_train(B_tr, T_train, tc.ce_chunk_tokens, tc.grad_checkpoint != 0, !lc.enabled(),
         tc.use_fp8 != 0, tc.keep_layers, gen_kv_est);
 
     void* ref_param_base = nullptr;
@@ -757,17 +779,17 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
     cudaMemGetInfo(&free_vram, &total_vram);
     double used_gb = (double)(total_vram - free_vram) / (1024.0 * 1024.0 * 1024.0);
     const char* mode_str = use_qlora ? "QLoRA-NF4" : (m.is_fp8_lora ? (m.fp8_ctx.hw_fp8 ? "FP8-LoRA(hw)" : "FP8-LoRA(qdq)") : (lc.enabled() ? "LoRA" : "Full"));
-    printf("[MT-GRPO/%s] model=%s | mode=%s(r=%d) | keep=%d/%d gdn_cache=%d/%d | T_max=%d turn_tok=%d | levels=%d | prompts=%d x G=%d (B_ro=%d, K_ro=%d, B_tr=%d, ep=%d, kl=%.3f, rmode=%d, think=%d) | trainable=%.2fM | VRAM=%.2f GB\n",
+    printf("[MT-GRPO/%s] model=%s | mode=%s(r=%d) | keep=%d/%d gdn_cache=%d/%d | T_max=%d T_tr=%d turn_tok=%d | levels=%d | prompts=%d x G=%d (B_ro=%d, K_ro=%d, B_tr=%d, ep=%d, kl=%.3f, rmode=%d, think=%d) | trainable=%.2fM | VRAM=%.2f GB\n",
         mc.env_name, model_path, mode_str, lc.rank, m.stored_layers, cfg.num_layers,
         m.gdn_cached_layers + (m.last_lin_layer >= 0 ? 1 : 0), cfg.num_linear_layers(),
-        T_max, mc.max_turn_tokens, env.num_tasks(),
+        T_max, T_train, mc.max_turn_tokens, env.num_tasks(),
         gc.prompts_per_step, gc.group_size, B_ro, K_ro, B_tr, gc.grpo_epochs, gc.kl_coef,
         mc.reward_mode, mc.thinking, (double)trainable / 1e6, used_gb);
 
     cudaStream_t grpo_stream = nullptr;
     LLM_CUDA_CHECK(cudaStreamCreateWithFlags(&grpo_stream, cudaStreamNonBlocking));
 
-    size_t N_mb = (size_t)B_tr * T_max;
+    size_t N_mb = (size_t)B_tr * T_train;
     size_t max_ro_toks = (size_t)B_ro * T_max;
     int *d_tok = nullptr, *d_doc = nullptr, *d_pos = nullptr;
     int *d_act_idx = nullptr, *d_act_tgt = nullptr;
@@ -789,49 +811,67 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
     LLM_CUDA_CHECK(cudaMemset(d_metrics, 0, 3 * sizeof(float)));
     LLM_CUDA_CHECK(cudaStreamSynchronize(0));
 
-    // Split CUDA Graphs for transformer layers (forward, ref forward, backward)
-    cudaGraphExec_t fwd_layers_exec = nullptr;
-    cudaGraphExec_t ref_layers_exec = nullptr;
-    cudaGraphExec_t bwd_layers_exec = nullptr;
-    if (tc.use_cudagraphs != 0) {
-        m.layers_forward(d_tok, B_tr, T_max, grpo_stream, d_doc, d_pos);
+    // T3: Multi-bucket Split CUDA Graphs for transformer layers (captures any encountered 512-tok bucket lazily!)
+    struct TrainGraphTriple {
+        cudaGraphExec_t fwd = nullptr;
+        cudaGraphExec_t ref = nullptr;
+        cudaGraphExec_t bwd = nullptr;
+    };
+    std::unordered_map<int, TrainGraphTriple> train_graphs;
+    auto ensure_train_graphs = [&](int T_run) -> const TrainGraphTriple* {
+        if (tc.use_cudagraphs == 0) return nullptr;
+        auto it = train_graphs.find(T_run);
+        if (it != train_graphs.end()) return &it->second;
+        size_t N_run = (size_t)B_tr * (size_t)T_run;
+        LLM_CUDA_CHECK(cudaMemsetAsync(d_tok, 0, N_run * sizeof(int), grpo_stream));
+        LLM_CUDA_CHECK(cudaMemsetAsync(d_doc, 0, N_run * sizeof(int), grpo_stream));
+        LLM_CUDA_CHECK(cudaMemsetAsync(d_pos, 0, N_run * sizeof(int), grpo_stream));
+        TrainGraphTriple tg{};
+        m.layers_forward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
         LLM_CUDA_CHECK(cudaStreamSynchronize(grpo_stream));
         cudaGraph_t gf = nullptr;
         LLM_CUDA_CHECK(cudaStreamBeginCapture(grpo_stream, cudaStreamCaptureModeRelaxed));
-        m.layers_forward(d_tok, B_tr, T_max, grpo_stream, d_doc, d_pos);
+        m.layers_forward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
         LLM_CUDA_CHECK(cudaStreamEndCapture(grpo_stream, &gf));
-        LLM_CUDA_CHECK(cudaGraphInstantiate(&fwd_layers_exec, gf, nullptr, nullptr, 0));
+        LLM_CUDA_CHECK(cudaGraphInstantiate(&tg.fwd, gf, nullptr, nullptr, 0));
         LLM_CUDA_CHECK(cudaGraphDestroy(gf));
 
         if (d_ref_all) {
             if (lc.enabled()) m.bypass_lora = true;
             else m.rebase_params(ref_param_base);
-            m.layers_forward(d_tok, B_tr, T_max, grpo_stream, d_doc, d_pos);
+            m.layers_forward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
             LLM_CUDA_CHECK(cudaStreamSynchronize(grpo_stream));
             cudaGraph_t gr = nullptr;
             LLM_CUDA_CHECK(cudaStreamBeginCapture(grpo_stream, cudaStreamCaptureModeRelaxed));
-            m.layers_forward(d_tok, B_tr, T_max, grpo_stream, d_doc, d_pos);
+            m.layers_forward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
             LLM_CUDA_CHECK(cudaStreamEndCapture(grpo_stream, &gr));
-            LLM_CUDA_CHECK(cudaGraphInstantiate(&ref_layers_exec, gr, nullptr, nullptr, 0));
+            LLM_CUDA_CHECK(cudaGraphInstantiate(&tg.ref, gr, nullptr, nullptr, 0));
             LLM_CUDA_CHECK(cudaGraphDestroy(gr));
             if (lc.enabled()) m.bypass_lora = false;
             else m.rebase_params(m.param_alloc.base);
         }
 
         m.zero_grads(grpo_stream);
-        m.layers_forward(d_tok, B_tr, T_max, grpo_stream, d_doc, d_pos);
-        LLM_CUDA_CHECK(cudaMemsetAsync(m.tmp_h, 0, N_mb * cfg.hidden_size * sizeof(llm_t), grpo_stream));
-        m.layers_backward(d_tok, B_tr, T_max, grpo_stream, d_doc, d_pos);
+        m.layers_forward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
+        LLM_CUDA_CHECK(cudaMemsetAsync(m.tmp_h, 0, N_run * cfg.hidden_size * sizeof(llm_t), grpo_stream));
+        m.layers_backward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
         LLM_CUDA_CHECK(cudaStreamSynchronize(grpo_stream));
         cudaGraph_t gb = nullptr;
         LLM_CUDA_CHECK(cudaStreamBeginCapture(grpo_stream, cudaStreamCaptureModeRelaxed));
-        m.layers_backward(d_tok, B_tr, T_max, grpo_stream, d_doc, d_pos);
+        m.layers_backward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
         LLM_CUDA_CHECK(cudaStreamEndCapture(grpo_stream, &gb));
-        LLM_CUDA_CHECK(cudaGraphInstantiate(&bwd_layers_exec, gb, nullptr, nullptr, 0));
+        LLM_CUDA_CHECK(cudaGraphInstantiate(&tg.bwd, gb, nullptr, nullptr, 0));
         LLM_CUDA_CHECK(cudaGraphDestroy(gb));
         m.zero_grads(grpo_stream);
         LLM_CUDA_CHECK(cudaStreamSynchronize(grpo_stream));
-    }
+        auto res = train_graphs.emplace(T_run, tg);
+        return &res.first->second;
+    };
+    // Default 0 = exact 64-tok trimming (zero wasted padding FLOPs on compute-bound GPUs; full T_train bins still hit CUDA Graph).
+    // Opt-in PUFLLM_GRAPH_BUCKET=256|512 enables lazy multi-bucket CUDA Graphs for launch-bound small models / ultra-fast GPUs.
+    int graph_bucket_q = 0;
+    if (const char* env_gb = getenv("PUFLLM_GRAPH_BUCKET")) graph_bucket_q = atoi(env_gb);
+    if (tc.use_cudagraphs != 0) ensure_train_graphs(T_train);
 
     int n_tasks = env.num_tasks();
     int* task_perm = (int*)malloc((size_t)n_tasks * sizeof(int));
@@ -853,18 +893,21 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
         LLM_CUDA_CHECK(cudaStreamSynchronize(grpo_stream));
     }
 
-    // Host staging buffers for FFD-packed training sequences (sized for full rounded microbatch padding!)
+    // T3: Pinned host staging buffers for FFD-packed training sequences (zero pageable H2D stalls!)
     size_t max_packed_toks = (size_t)max_mb * N_mb;
-    std::vector<int> h_full_tok(max_packed_toks);
+    int *h_full_tok = nullptr, *h_full_doc = nullptr, *h_full_pos = nullptr;
+    int *h_act_idx = nullptr, *h_act_tgt = nullptr;
+    float *h_act_msk = nullptr, *h_act_adv = nullptr;
+    LLM_CUDA_CHECK(cudaHostAlloc(&h_full_tok, max_packed_toks * sizeof(int), cudaHostAllocDefault));
+    LLM_CUDA_CHECK(cudaHostAlloc(&h_full_doc, max_packed_toks * sizeof(int), cudaHostAllocDefault));
+    LLM_CUDA_CHECK(cudaHostAlloc(&h_full_pos, max_packed_toks * sizeof(int), cudaHostAllocDefault));
+    LLM_CUDA_CHECK(cudaHostAlloc(&h_act_idx, max_ro_toks * sizeof(int), cudaHostAllocDefault));
+    LLM_CUDA_CHECK(cudaHostAlloc(&h_act_tgt, max_ro_toks * sizeof(int), cudaHostAllocDefault));
+    LLM_CUDA_CHECK(cudaHostAlloc(&h_act_msk, max_ro_toks * sizeof(float), cudaHostAllocDefault));
+    LLM_CUDA_CHECK(cudaHostAlloc(&h_act_adv, max_ro_toks * sizeof(float), cudaHostAllocDefault));
     std::vector<int> h_full_tgt(max_packed_toks);
-    std::vector<int> h_full_doc(max_packed_toks);
-    std::vector<int> h_full_pos(max_packed_toks);
     std::vector<float> h_full_msk(max_packed_toks);
     std::vector<float> h_full_adv(max_packed_toks);
-    std::vector<int> h_act_idx(max_ro_toks);
-    std::vector<int> h_act_tgt(max_ro_toks);
-    std::vector<float> h_act_msk(max_ro_toks);
-    std::vector<float> h_act_adv(max_ro_toks);
     std::vector<int> mb_act_off((size_t)max_mb, 0);
     std::vector<int> mb_act_cnt((size_t)max_mb, 0);
 
@@ -1124,7 +1167,7 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
             if (sl <= 0) continue;
             int chosen = -1;
             for (int s = 0; s < (int)slot_used.size(); s++) {
-                if (slot_used[(size_t)s] + sl <= T_max) { chosen = s; break; }
+                if (slot_used[(size_t)s] + sl <= T_train) { chosen = s; break; }
             }
             if (chosen < 0) {
                 chosen = (int)slot_used.size();
@@ -1158,7 +1201,7 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
             float adv_b = ro_adv[(size_t)b];
             const auto& toks = trajs[(size_t)b].tokens;
             const auto& msk = trajs[(size_t)b].mask;
-            size_t base = (size_t)s * T_max + off;
+            size_t base = (size_t)s * T_train + off;
             for (int j = 0; j < sl; j++) {
                 h_full_tok[base + j] = toks[(size_t)j];
                 h_full_tgt[base + j] = toks[(size_t)(j + 1)];
@@ -1170,14 +1213,15 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
             }
         }
 
-        // Compute trimmed effective length per microbatch when B_tr==1 (skips trailing pad GEMMs losslessly!)
-        std::vector<int> mb_T_run((size_t)num_packed_mb, T_max);
+        // Compute bucketed effective length per microbatch when B_tr==1
+        std::vector<int> mb_T_run((size_t)num_packed_mb, T_train);
         if (B_tr == 1) {
+            int step_q = (tc.use_cudagraphs != 0 && graph_bucket_q >= 64 && T_train >= graph_bucket_q) ? graph_bucket_q : 64;
             for (int mb = 0; mb < num_packed_mb; mb++) {
                 int used = (mb < num_slots) ? slot_used[(size_t)mb] : 0;
-                int trun = ((used + 63) / 64) * 64;
-                if (trun < 64) trun = 64;
-                if (trun > T_max - 256) trun = T_max;
+                int trun = ((used + step_q - 1) / step_q) * step_q;
+                if (trun < step_q) trun = step_q;
+                if (trun > T_train) trun = T_train;
                 mb_T_run[(size_t)mb] = trun;
             }
         }
@@ -1212,6 +1256,12 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
         bool skip_zero_grad = (!any_nonzero_adv && (!use_kl || opt.step_count == 0));
         bool need_old_lp = (gc.grpo_epochs > 1);
         if (total_valid_toks > 0.0 && !skip_zero_grad) {
+            // Ensure CUDA Graphs exist for every active T_run bucket BEFORE training passes (zero mid-epoch grad disruption!)
+            if (tc.use_cudagraphs != 0 && graph_bucket_q >= 64) {
+                for (int mb = 0; mb < num_packed_mb; mb++) {
+                    if (mb_act_cnt[(size_t)mb] > 0) ensure_train_graphs(mb_T_run[(size_t)mb]);
+                }
+            }
             // 5a. Reference-policy logprobs (old_lp is captured directly in ep==0 -> eliminates 1 full forward pass!)
             if (d_ref_all) {
                 if (lc.enabled()) m.bypass_lora = true;
@@ -1223,13 +1273,14 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
                     size_t N_run = (size_t)B_tr * (size_t)T_run;
                     size_t off = (size_t)mb * N_mb;
                     int aoff = mb_act_off[(size_t)mb];
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_full_tok.data() + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_doc, h_full_doc.data() + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_pos, h_full_pos.data() + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_idx, h_act_idx.data() + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_tgt, h_act_tgt.data() + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_msk, h_act_msk.data() + aoff, (size_t)n_act * sizeof(float), cudaMemcpyHostToDevice, grpo_stream));
-                    if (T_run == T_max && ref_layers_exec) LLM_CUDA_CHECK(cudaGraphLaunch(ref_layers_exec, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_full_tok + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_doc, h_full_doc + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_pos, h_full_pos + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_idx, h_act_idx + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_tgt, h_act_tgt + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_msk, h_act_msk + aoff, (size_t)n_act * sizeof(float), cudaMemcpyHostToDevice, grpo_stream));
+                    auto git = train_graphs.find(T_run);
+                    if (git != train_graphs.end() && git->second.ref) LLM_CUDA_CHECK(cudaGraphLaunch(git->second.ref, grpo_stream));
                     else m.layers_forward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
                     model_lm_head_logprobs_active(m, d_act_idx, d_act_tgt, d_act_msk,
                         d_ref_all + aoff, n_act, inv_T, grpo_stream);
@@ -1253,21 +1304,22 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
                     size_t N_run = (size_t)B_tr * (size_t)T_run;
                     size_t off = (size_t)mb * N_mb;
                     int aoff = mb_act_off[(size_t)mb];
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_full_tok.data() + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_doc, h_full_doc.data() + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_pos, h_full_pos.data() + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_idx, h_act_idx.data() + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_tgt, h_act_tgt.data() + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_msk, h_act_msk.data() + aoff, (size_t)n_act * sizeof(float), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_adv, h_act_adv.data() + aoff, (size_t)n_act * sizeof(float), cudaMemcpyHostToDevice, grpo_stream));
-                    if (T_run == T_max && fwd_layers_exec) LLM_CUDA_CHECK(cudaGraphLaunch(fwd_layers_exec, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_full_tok + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_doc, h_full_doc + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_pos, h_full_pos + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_idx, h_act_idx + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_tgt, h_act_tgt + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_msk, h_act_msk + aoff, (size_t)n_act * sizeof(float), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_adv, h_act_adv + aoff, (size_t)n_act * sizeof(float), cudaMemcpyHostToDevice, grpo_stream));
+                    auto git = train_graphs.find(T_run);
+                    if (git != train_graphs.end() && git->second.fwd) LLM_CUDA_CHECK(cudaGraphLaunch(git->second.fwd, grpo_stream));
                     else m.layers_forward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
                     model_lm_head_grpo_bwd_active(m, d_act_idx, d_act_tgt, d_act_msk,
                         (need_old_lp && ep > 0) ? (d_olp_all + aoff) : nullptr, d_ref_all ? (d_ref_all + aoff) : nullptr,
                         d_act_adv, d_metrics, n_act, (int)N_run, inv_T, gc.clip_eps, gc.kl_coef,
                         grad_scale, nullptr, grpo_stream,
                         (need_old_lp && ep == 0) ? (d_olp_all + aoff) : nullptr);
-                    if (T_run == T_max && bwd_layers_exec) LLM_CUDA_CHECK(cudaGraphLaunch(bwd_layers_exec, grpo_stream));
+                    if (git != train_graphs.end() && git->second.bwd) LLM_CUDA_CHECK(cudaGraphLaunch(git->second.bwd, grpo_stream));
                     else m.layers_backward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
                 }
                 gnorm = opt.step(cur_lr, cur_mlr, tc.beta1, tc.beta2, tc.eps,
@@ -1328,9 +1380,14 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
     }
 
     free(task_perm);
-    if (fwd_layers_exec) cudaGraphExecDestroy(fwd_layers_exec);
-    if (ref_layers_exec) cudaGraphExecDestroy(ref_layers_exec);
-    if (bwd_layers_exec) cudaGraphExecDestroy(bwd_layers_exec);
+    for (auto& kv : train_graphs) {
+        if (kv.second.fwd) cudaGraphExecDestroy(kv.second.fwd);
+        if (kv.second.ref) cudaGraphExecDestroy(kv.second.ref);
+        if (kv.second.bwd) cudaGraphExecDestroy(kv.second.bwd);
+    }
+    train_graphs.clear();
+    cudaFreeHost(h_full_tok); cudaFreeHost(h_full_doc); cudaFreeHost(h_full_pos);
+    cudaFreeHost(h_act_idx); cudaFreeHost(h_act_tgt); cudaFreeHost(h_act_msk); cudaFreeHost(h_act_adv);
     cudaStreamDestroy(grpo_stream);
     cudaFree(d_tok); cudaFree(d_doc); cudaFree(d_pos);
     cudaFree(d_act_idx); cudaFree(d_act_tgt); cudaFree(d_act_msk); cudaFree(d_act_adv);
