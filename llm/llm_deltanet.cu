@@ -201,16 +201,18 @@ __global__ void llm_gdn_conv1d_silu_decode_kernel(
         const llm_t* __restrict__ w,
         int B, int C,
         const unsigned char* __restrict__ finished = nullptr,
-        int x_stride = 0) {
+        int x_stride = 0,
+        const int* __restrict__ slot_map = nullptr) {
     long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
     long total = (long)B * C;
     if (idx >= total) return;
     int c = (int)(idx % C);
     int b = (int)(idx / C);
     if (finished && finished[b]) return;
+    int phys = slot_map ? slot_map[b] : b;
     int xs = (x_stride > 0) ? x_stride : C;
 
-    llm_t* st = conv_state + ((long)b * C + c) * 3;
+    llm_t* st = conv_state + ((long)phys * C + c) * 3;
     float s0 = llm_to_f32(st[0]);
     float s1 = llm_to_f32(st[1]);
     float s2 = llm_to_f32(st[2]);
@@ -1811,7 +1813,8 @@ __global__ void __launch_bounds__(128) llm_gdn_recurrent_kernel(
         const int* __restrict__ slot_len,         // nullptr -> len=1
         int B, int nk, int nv, int dk, int dv,
         const unsigned char* __restrict__ finished = nullptr,
-        int ba_stride = 0) {
+        int ba_stride = 0,
+        const int* __restrict__ slot_map = nullptr) {
     int bvh = blockIdx.x;
     int v_blk = blockIdx.y;
     int v0 = v_blk * BV;
@@ -1819,6 +1822,7 @@ __global__ void __launch_bounds__(128) llm_gdn_recurrent_kernel(
 
     int b = bvh / nv;
     if (finished && finished[b]) return;
+    int phys = slot_map ? slot_map[b] : b;
     int vh = bvh % nv;
     int v_per_k = nv / nk;
     int kh = vh / v_per_k;
@@ -1838,7 +1842,7 @@ __global__ void __launch_bounds__(128) llm_gdn_recurrent_kernel(
     float dtb = dt_bias[vh];
     float q_scale = rsqrtf((float)dk);
 
-    llm_gdn_state_t* S_base = S_state + ((long)b * nv + vh) * dk * dv;
+    llm_gdn_state_t* S_base = S_state + ((long)phys * nv + vh) * dk * dv;
     int k_base = warp * 32;
     int v_col = v0 + lane;
     bool v_valid = (v_col < dv);
@@ -1932,11 +1936,12 @@ static inline void launch_llm_gdn_recurrent(
         const float* A_log, const float* dt_bias,
         const int* slot_off, const int* slot_len,
         int B, int nk, int nv, int dk, int dv, cudaStream_t stream,
-        const unsigned char* finished = nullptr, int ba_stride = 0) {
+        const unsigned char* finished = nullptr, int ba_stride = 0,
+        const int* slot_map = nullptr) {
     constexpr int BV = 32;
     dim3 grid(B * nv, (dv + BV - 1) / BV);
     llm_gdn_recurrent_kernel<BV><<<grid, 128, 0, stream>>>(
-        o_out, S_state, conv_out, ba, A_log, dt_bias, slot_off, slot_len, B, nk, nv, dk, dv, finished, ba_stride);
+        o_out, S_state, conv_out, ba, A_log, dt_bias, slot_off, slot_len, B, nk, nv, dk, dv, finished, ba_stride, slot_map);
 }
 
 #if !defined(LLM_PRECISION_FLOAT)
@@ -1959,7 +1964,8 @@ __global__ void __launch_bounds__(128) llm_gdn_recurrent_v2_d128_kernel(
         const int* __restrict__ slot_len,             // nullptr -> len=1
         int B, int nk, int nv, float rms_eps,
         const unsigned char* __restrict__ finished = nullptr,
-        int in_all_stride = 0) {
+        int in_all_stride = 0,
+        const int* __restrict__ slot_map = nullptr) {
     constexpr int BV = V_PER_LANE * 32;
     int bvh = blockIdx.x;
     int v_blk = blockIdx.y;
@@ -1968,6 +1974,7 @@ __global__ void __launch_bounds__(128) llm_gdn_recurrent_v2_d128_kernel(
 
     int b = bvh / nv;
     if (finished && finished[b]) return;
+    int phys = slot_map ? slot_map[b] : b;
     int off = slot_off ? slot_off[b] : b;
     int len = slot_len ? slot_len[b] : 1;
     if (len <= 0) return;
@@ -1987,7 +1994,7 @@ __global__ void __launch_bounds__(128) llm_gdn_recurrent_v2_d128_kernel(
     float dtb = dt_bias[vh];
     constexpr float q_scale = 0.08838834764831845f; // 1 / sqrt(128)
 
-    llm_gdn_state_t* S_base = S_state + (long)bvh * 128 * 128;
+    llm_gdn_state_t* S_base = S_state + ((long)phys * nv + vh) * 128 * 128;
     int k_base = warp * 32;
 
     float s_reg[V_PER_LANE][32];
@@ -2137,10 +2144,11 @@ static inline void launch_llm_gdn_recurrent_v2_d128(
         const float* A_log, const float* dt_bias,
         const int* slot_off, const int* slot_len,
         int B, int nk, int nv, cudaStream_t stream,
-        const unsigned char* finished = nullptr, int in_all_stride = 0) {
+        const unsigned char* finished = nullptr, int in_all_stride = 0,
+        const int* slot_map = nullptr) {
     llm_gdn_recurrent_v2_d128_kernel<2, false><<<dim3(B * nv, 2), 128, 0, stream>>>(
         o_out, S_state, conv_out, nullptr, ba, A_log, dt_bias, nullptr,
-        slot_off, slot_len, B, nk, nv, 1e-6f, finished, in_all_stride);
+        slot_off, slot_len, B, nk, nv, 1e-6f, finished, in_all_stride, slot_map);
 }
 
 static inline void launch_llm_gdn_recurrent_fused_d128(
@@ -2149,10 +2157,11 @@ static inline void launch_llm_gdn_recurrent_fused_d128(
         const float* A_log, const float* dt_bias, const __nv_bfloat16* gdn_norm_w,
         const int* slot_off, const int* slot_len,
         int B, int nk, int nv, float rms_eps, cudaStream_t stream,
-        const unsigned char* finished = nullptr, int in_all_stride = 0) {
+        const unsigned char* finished = nullptr, int in_all_stride = 0,
+        const int* slot_map = nullptr) {
     llm_gdn_recurrent_v2_d128_kernel<4, true><<<dim3(B * nv, 1), 128, 0, stream>>>(
         o_out, S_state, conv_out, z_in, ba, A_log, dt_bias, gdn_norm_w,
-        slot_off, slot_len, B, nk, nv, rms_eps, finished, in_all_stride);
+        slot_off, slot_len, B, nk, nv, rms_eps, finished, in_all_stride, slot_map);
 }
 #endif
 
@@ -2283,23 +2292,21 @@ __global__ void llm_gdn_rmsnorm_gated_bwd_kernel(
     }
 }
 
-// Broadcast GDN state (num_lin, max_B, s_elems) & conv_state (num_lin, max_B, c_elems)
+// Broadcast GDN state (num_lin, stride_B, s_elems) & conv_state (num_lin, stride_B, c_elems) to arbitrary dst_slots[] (no B<=64 cap!)
 __global__ void llm_gdn_broadcast_state_kernel(
         llm_gdn_state_t* __restrict__ S_state,
         llm_t* __restrict__ conv_state,
-        int num_lin, int max_B, int src_slot, uint64_t dst_mask,
+        int num_lin, int stride_B, int src_slot, const int* __restrict__ dst_slots, int n_dst,
         size_t s_elems_per_slot, size_t c_elems_per_slot) {
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     size_t total_s = (size_t)num_lin * s_elems_per_slot;
     if (idx < total_s) {
         size_t li = idx / s_elems_per_slot;
         size_t e  = idx % s_elems_per_slot;
-        size_t layer_base = li * (size_t)max_B * s_elems_per_slot;
+        size_t layer_base = li * (size_t)stride_B * s_elems_per_slot;
         llm_gdn_state_t sv = S_state[layer_base + (size_t)src_slot * s_elems_per_slot + e];
-        uint64_t m = dst_mask;
-        while (m) {
-            int dst = __ffsll((long long)m) - 1;
-            m &= (m - 1);
+        for (int j = 0; j < n_dst; j++) {
+            int dst = dst_slots[j];
             S_state[layer_base + (size_t)dst * s_elems_per_slot + e] = sv;
         }
     }
@@ -2307,12 +2314,10 @@ __global__ void llm_gdn_broadcast_state_kernel(
     if (idx < total_c) {
         size_t li = idx / c_elems_per_slot;
         size_t e  = idx % c_elems_per_slot;
-        size_t layer_base = li * (size_t)max_B * c_elems_per_slot;
+        size_t layer_base = li * (size_t)stride_B * c_elems_per_slot;
         llm_t cv = conv_state[layer_base + (size_t)src_slot * c_elems_per_slot + e];
-        uint64_t m = dst_mask;
-        while (m) {
-            int dst = __ffsll((long long)m) - 1;
-            m &= (m - 1);
+        for (int j = 0; j < n_dst; j++) {
+            int dst = dst_slots[j];
             conv_state[layer_base + (size_t)dst * c_elems_per_slot + e] = cv;
         }
     }
@@ -2321,18 +2326,16 @@ __global__ void llm_gdn_broadcast_state_kernel(
 __global__ void llm_gdn_zero_slots_kernel(
         llm_gdn_state_t* __restrict__ S_state,
         llm_t* __restrict__ conv_state,
-        int num_lin, int max_B, uint64_t slot_mask,
+        int num_lin, int stride_B, const int* __restrict__ slots, int n_slots,
         size_t s_elems_per_slot, size_t c_elems_per_slot) {
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     size_t total_s = (size_t)num_lin * s_elems_per_slot;
     if (idx < total_s) {
         size_t li = idx / s_elems_per_slot;
         size_t e  = idx % s_elems_per_slot;
-        size_t layer_base = li * (size_t)max_B * s_elems_per_slot;
-        uint64_t m = slot_mask;
-        while (m) {
-            int s = __ffsll((long long)m) - 1;
-            m &= (m - 1);
+        size_t layer_base = li * (size_t)stride_B * s_elems_per_slot;
+        for (int j = 0; j < n_slots; j++) {
+            int s = slots[j];
             S_state[layer_base + (size_t)s * s_elems_per_slot + e] = llm_gdn_st_from_f32(0.0f);
         }
     }
@@ -2340,11 +2343,9 @@ __global__ void llm_gdn_zero_slots_kernel(
     if (idx < total_c) {
         size_t li = idx / c_elems_per_slot;
         size_t e  = idx % c_elems_per_slot;
-        size_t layer_base = li * (size_t)max_B * c_elems_per_slot;
-        uint64_t m = slot_mask;
-        while (m) {
-            int s = __ffsll((long long)m) - 1;
-            m &= (m - 1);
+        size_t layer_base = li * (size_t)stride_B * c_elems_per_slot;
+        for (int j = 0; j < n_slots; j++) {
+            int s = slots[j];
             conv_state[layer_base + (size_t)s * c_elems_per_slot + e] = llm_from_f32(0.0f);
         }
     }

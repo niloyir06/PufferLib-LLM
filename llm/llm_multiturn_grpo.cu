@@ -486,8 +486,11 @@ static void rollout_multiturn_continuous(
         bool thinking_on,
         std::vector<MultiTurnTrajectory>& out_trajs,
         bool verbose_first,
-        DoneCb on_ep_done) {
+        DoneCb on_ep_done,
+        const bool* early_stop = nullptr,
+        int* out_started_eps = nullptr) {
     out_trajs.assign((size_t)N_total, MultiTurnTrajectory{});
+    if (out_started_eps) *out_started_eps = 0;
     if (N_total <= 0) return;
     int K = (K_slots < N_total) ? K_slots : N_total;
     if (K < 1) K = 1;
@@ -556,7 +559,7 @@ static void rollout_multiturn_continuous(
     };
 
     auto refill_slots_batch = [&](const std::vector<int>& slots_to_refill) {
-        if (slots_to_refill.empty()) return;
+        if (slots_to_refill.empty() || (early_stop && *early_stop)) return;
         std::vector<int> r_slots, r_tasks, r_eps;
         r_slots.reserve(slots_to_refill.size());
         r_tasks.reserve(slots_to_refill.size());
@@ -587,6 +590,7 @@ static void rollout_multiturn_continuous(
                 pre_finished.push_back(s);
             }
         }
+        if (early_stop && *early_stop) break;
         if (!pre_finished.empty()) refill_slots_batch(pre_finished);
 
         for (int s = 0; s < K; s++) {
@@ -664,8 +668,10 @@ static void rollout_multiturn_continuous(
                 traj_msk[s].push_back(0);
             }
         }
+        if (early_stop && *early_stop) break;
         if (!post_finished.empty()) refill_slots_batch(post_finished);
     }
+    if (out_started_eps) *out_started_eps = next_ep;
 }
 
 // Single-wave convenience wrapper (preserves exact API for tests & callers)
@@ -718,8 +724,8 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
 
     bool use_kl = (gc.kl_coef > 0.0f);
     size_t fp8_est = (tc.use_fp8 && lc.enabled() && !use_qlora) ? (m.param_alloc.total_bytes / 2ull) : 0ull;
-    size_t gen_kv_est = (size_t)K_ro * (size_t)cfg.num_full_layers() * 2 * cfg.num_kv_heads * T_max * cfg.head_dim * sizeof(llm_t)
-        + (cfg.has_linear_layers() ? ((size_t)K_ro * (size_t)cfg.num_linear_layers() * ((size_t)cfg.lin_num_v_heads * cfg.lin_head_k_dim * cfg.lin_head_v_dim * sizeof(llm_gdn_state_t) + (size_t)cfg.lin_conv_dim() * 3 * sizeof(llm_t))) : 0ull)
+    size_t gen_kv_est = (size_t)(K_ro + 1) * (size_t)cfg.num_full_layers() * 2 * cfg.num_kv_heads * T_max * cfg.head_dim * sizeof(llm_t)
+        + (cfg.has_linear_layers() ? ((size_t)(K_ro + 1) * (size_t)cfg.num_linear_layers() * ((size_t)cfg.lin_num_v_heads * cfg.lin_head_k_dim * cfg.lin_head_v_dim * sizeof(llm_gdn_state_t) + (size_t)cfg.lin_conv_dim() * 3 * sizeof(llm_t))) : 0ull)
         + (size_t)K_ro * cfg.vocab_size * sizeof(llm_t)
         + (size_t)K_ro * pf_chunk_T * (cfg.hidden_size * 5 + cfg.intermediate_size * 3 + cfg.qkv_dim() * 2) * sizeof(llm_t)
         + ((use_kl && !lc.enabled()) ? m.param_alloc.total_bytes : 0ull)
@@ -873,22 +879,14 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
         double ts0 = llm_wall_time();
 
         // 1. Sample `prompts_per_step` levels and replicate each `group_size` times.
-        //    With --dyn-rounds=R (dynamic sampling), repeat sample+rollout up to R rounds, keeping only
-        //    groups with both wins and losses until `prompts_per_step` of them are collected; any shortfall
-        //    is filled with the other groups (zero advantage).
-        std::vector<int> step_tasks((size_t)B_ro);
+        //    With --dyn-rounds=R (R >= 2), stream up to R * prompts_per_step groups continuously through K_ro
+        //    slots (zero inter-round drain-to-zero barrier!) and stop the moment `prompts_per_step` mixed groups complete.
         std::vector<int> step_picked;
-        std::vector<unsigned char> round_is_replay((size_t)gc.prompts_per_step, 0);
         std::vector<MultiTurnTrajectory> trajs((size_t)B_ro);
-        std::vector<MultiTurnTrajectory> dyn_mixed, dyn_other;
-        int n_replayed = 0, n_rounds = 0, n_replay_new = 0, n_replay_drop = 0;
+        int n_replayed = 0, n_prompts_tried = 0, n_replay_new = 0, n_replay_drop = 0;
         int stage_before = env.has_curriculum() ? env.curriculum_stage() : -1;
-        const int max_rounds = (mc.dyn_rounds > 0) ? mc.dyn_rounds : 1;
-        for (int round = 0; round < max_rounds; round++) {
-        n_rounds++;
-        std::fill(round_is_replay.begin(), round_is_replay.end(), (unsigned char)0);
-        if (env.has_curriculum()) env.prefetch_curriculum_samples(gc.prompts_per_step, &cu_rng);
-        for (int pi = 0; pi < gc.prompts_per_step; pi++) {
+        auto sample_one_level = [&](unsigned char& is_rep_out) -> int {
+            is_rep_out = 0;
             int tidx = -1;
             if (mc.replay_prob > 0.0f && !replay.empty() &&
                 (double)rand_r(&cu_rng) / ((double)RAND_MAX + 1.0) < mc.replay_prob) {
@@ -902,62 +900,48 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
                     for (int x : step_picked) dup |= (x == replay[j].level);
                     if (!dup) tidx = replay[j].level;
                 }
-                if (tidx >= 0) { n_replayed++; round_is_replay[(size_t)pi] = 1; }
+                if (tidx >= 0) { n_replayed++; is_rep_out = 1; }
             }
-            if (tidx >= 0) {
-                // drawn from the replay buffer
-            } else if (env.has_curriculum()) {
-                tidx = env.sample_curriculum_level(&cu_rng);
-            } else {
-                if (t_cursor >= n_tasks) {
-                    t_cursor = 0;
-                    if (tc.shuffle) llm_shuffle_indices(task_perm, n_tasks, shuf_rng);
+            if (tidx < 0) {
+                if (env.has_curriculum()) {
+                    tidx = env.sample_curriculum_level(&cu_rng);
+                } else {
+                    if (t_cursor >= n_tasks) {
+                        t_cursor = 0;
+                        if (tc.shuffle) llm_shuffle_indices(task_perm, n_tasks, shuf_rng);
+                    }
+                    tidx = task_perm[t_cursor++];
                 }
-                tidx = task_perm[t_cursor++];
             }
             step_picked.push_back(tidx);
-            for (int g = 0; g < gc.group_size; g++) step_tasks[(size_t)(pi * gc.group_size + g)] = tidx;
-        }
-
-        // 2. Run multi-turn rollouts with continuous slot-level batching (shared loop with eval_dungeon!)
-        {
-            uint64_t round_seed = (uint64_t)tc.seed + (uint64_t)step * 10007ULL + (uint64_t)round * 7919ULL;
-            rollout_multiturn_continuous(gen, tok, env, step_tasks.data(), B_ro, K_ro,
-                T_max, mc.max_turn_tokens, gc.temperature, gc.top_k, gc.top_p, round_seed,
-                mc.thinking != 0, trajs, false, [](int) {});
-        }
-        // Record every freshly sampled (non-replayed) episode to the curriculum BEFORE dynamic filtering,
-        // so solve-rate / learnability stats are unbiased by --dyn-rounds or --replay.
-        if (env.has_curriculum()) {
-            std::vector<MultiTurnTrajectory> rec_eps;
-            for (int pi = 0; pi < gc.prompts_per_step; pi++) {
-                if (round_is_replay[(size_t)pi]) continue;
+            return tidx;
+        };
+        auto record_group_stats = [&](const std::vector<MultiTurnTrajectory>& buf, int pi, unsigned char is_rep) {
+            if (env.has_curriculum() && !is_rep) {
+                std::vector<MultiTurnTrajectory> rec_eps;
+                rec_eps.reserve((size_t)gc.group_size);
                 for (int g = 0; g < gc.group_size; g++) {
                     MultiTurnTrajectory stub;
-                    const auto& tr = trajs[(size_t)(pi * gc.group_size + g)];
+                    const auto& tr = buf[(size_t)(pi * gc.group_size + g)];
                     stub.level_index = tr.level_index;
                     stub.true_solve = tr.true_solve;
                     stub.steps = tr.steps;
                     rec_eps.push_back(stub);
                 }
+                env.record_episodes_batch(rec_eps);
             }
-            env.record_episodes_batch(rec_eps);
-        }
-        // Update/evict replay entries on EVERY round's groups (so replayed levels that turn all-win/all-loss
-        // are always evicted even when later dyn rounds replace dyn_other).
-        if (mc.replay_prob > 0.0f) {
-            for (int pi = 0; pi < gc.prompts_per_step; pi++) {
-                int lvl = trajs[(size_t)(pi * gc.group_size)].level_index;
+            if (mc.replay_prob > 0.0f) {
+                int lvl = buf[(size_t)(pi * gc.group_size)].level_index;
                 int wins = 0;
                 for (int g = 0; g < gc.group_size; g++) {
-                    const auto& tr = trajs[(size_t)(pi * gc.group_size + g)];
+                    const auto& tr = buf[(size_t)(pi * gc.group_size + g)];
                     wins += (mc.reward_mode == 0) ? tr.true_solve : tr.visible_pass;
                 }
                 float p = (float)wins / (float)gc.group_size;
                 int j = -1;
                 for (size_t k = 0; k < replay.size(); k++) if (replay[k].level == lvl) { j = (int)k; break; }
                 if (wins > 0 && wins < gc.group_size) {
-                    if (j >= 0) { replay[(size_t)j].score = p * (1 - p); continue; }
+                    if (j >= 0) { replay[(size_t)j].score = p * (1 - p); return; }
                     if ((int)replay.size() >= mc.replay_max) {
                         size_t lo = 0;
                         for (size_t k = 1; k < replay.size(); k++) if (replay[k].score < replay[lo].score) lo = k;
@@ -970,35 +954,88 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
                     n_replay_drop++;
                 }
             }
-        }
-        if (mc.dyn_rounds <= 0) break;
-        for (int pi = 0; pi < gc.prompts_per_step; pi++) {   // sort this round's groups into mixed / other
-            // "mixed" = the group's rewards differ (with the win-only reward: both wins and losses)
-            float rmin = trajs[(size_t)(pi * gc.group_size)].reward, rmax = rmin;
+        };
+        auto is_group_mixed = [&](const std::vector<MultiTurnTrajectory>& buf, int pi) -> bool {
+            if (mc.dyn_win) {
+                int wins = 0;
+                for (int g = 0; g < gc.group_size; g++) wins += buf[(size_t)(pi * gc.group_size + g)].true_solve;
+                return wins > 0 && wins < gc.group_size;
+            }
+            float rmin = buf[(size_t)(pi * gc.group_size)].reward, rmax = rmin;
             for (int g = 1; g < gc.group_size; g++) {
-                float r = trajs[(size_t)(pi * gc.group_size + g)].reward;
+                float r = buf[(size_t)(pi * gc.group_size + g)].reward;
                 rmin = r < rmin ? r : rmin; rmax = r > rmax ? r : rmax;
             }
-            bool mixed = (rmax - rmin) > 1e-6f;
-            if (mc.dyn_win) {   // --dyn-win=1: a group counts as mixed only if it has both true wins and losses
-                int wins = 0;
-                for (int g = 0; g < gc.group_size; g++) wins += trajs[(size_t)(pi * gc.group_size + g)].true_solve;
-                mixed = wins > 0 && wins < gc.group_size;
+            return (rmax - rmin) > 1e-6f;
+        };
+
+        if (mc.dyn_rounds > 1) {
+            int max_groups = mc.dyn_rounds * gc.prompts_per_step;
+            int N_pool = max_groups * gc.group_size;
+            std::vector<int> pool_tasks((size_t)N_pool);
+            std::vector<unsigned char> pool_is_replay((size_t)max_groups, 0);
+            if (env.has_curriculum()) env.prefetch_curriculum_samples(max_groups, &cu_rng);
+            for (int pi = 0; pi < max_groups; pi++) {
+                int tidx = sample_one_level(pool_is_replay[(size_t)pi]);
+                for (int g = 0; g < gc.group_size; g++) pool_tasks[(size_t)(pi * gc.group_size + g)] = tidx;
             }
-            std::vector<MultiTurnTrajectory>& dst = mixed ? dyn_mixed : dyn_other;
-            if ((int)dst.size() < B_ro)
-                for (int g = 0; g < gc.group_size; g++) dst.push_back(std::move(trajs[(size_t)(pi * gc.group_size + g)]));
-        }
-        if ((int)dyn_mixed.size() >= B_ro) break;
-        }   // rounds
-        if (mc.dyn_rounds > 0) {   // assemble the step: mixed groups first, then fill with the rest
-            int n_mixed_groups = (int)dyn_mixed.size() / gc.group_size;
+
+            std::vector<MultiTurnTrajectory> pool_trajs;
+            std::vector<int> group_done_cnt((size_t)max_groups, 0);
+            std::vector<int> mixed_groups, other_groups;
+            bool stop_stream = false;
+            int started_eps = 0;
+            uint64_t step_seed = (uint64_t)tc.seed + (uint64_t)step * 10007ULL;
+            rollout_multiturn_continuous(gen, tok, env, pool_tasks.data(), N_pool, K_ro,
+                T_max, mc.max_turn_tokens, gc.temperature, gc.top_k, gc.top_p, step_seed,
+                mc.thinking != 0, pool_trajs, false, [&](int ep_idx) {
+                    int pi = ep_idx / gc.group_size;
+                    if (++group_done_cnt[(size_t)pi] == gc.group_size) {
+                        record_group_stats(pool_trajs, pi, pool_is_replay[(size_t)pi]);
+                        if (is_group_mixed(pool_trajs, pi)) {
+                            mixed_groups.push_back(pi);
+                            if ((int)mixed_groups.size() >= gc.prompts_per_step) stop_stream = true;
+                        } else {
+                            other_groups.push_back(pi);
+                        }
+                    }
+                }, &stop_stream, &started_eps);
+
+            int groups_started = (started_eps + gc.group_size - 1) / gc.group_size;
+            int groups_completed = (int)(mixed_groups.size() + other_groups.size());
+            n_prompts_tried = groups_completed;
             size_t k = 0;
-            for (size_t i = 0; i < dyn_mixed.size() && k < (size_t)B_ro; i++) trajs[k++] = std::move(dyn_mixed[i]);
-            for (size_t i = 0; i < dyn_other.size() && k < (size_t)B_ro; i++) trajs[k++] = std::move(dyn_other[i]);
-            printf("[MT-GRPO] dyn: %d round(s), %d levels tried, %d mixed groups kept\n",
-                n_rounds, n_rounds * gc.prompts_per_step,
-                n_mixed_groups < gc.prompts_per_step ? n_mixed_groups : gc.prompts_per_step);
+            for (int pi : mixed_groups) {
+                if (k >= (size_t)B_ro) break;
+                for (int g = 0; g < gc.group_size; g++) trajs[k++] = std::move(pool_trajs[(size_t)(pi * gc.group_size + g)]);
+            }
+            for (int pi : other_groups) {
+                if (k >= (size_t)B_ro) break;
+                for (int g = 0; g < gc.group_size; g++) trajs[k++] = std::move(pool_trajs[(size_t)(pi * gc.group_size + g)]);
+            }
+            int n_mixed_kept = ((int)mixed_groups.size() < gc.prompts_per_step) ? (int)mixed_groups.size() : gc.prompts_per_step;
+            printf("[MT-GRPO] dyn: streamed %d/%d groups (%d completed, %d mixed kept)\n",
+                groups_started, max_groups, groups_completed, n_mixed_kept);
+        } else {
+            std::vector<int> step_tasks((size_t)B_ro);
+            std::vector<unsigned char> round_is_replay((size_t)gc.prompts_per_step, 0);
+            if (env.has_curriculum()) env.prefetch_curriculum_samples(gc.prompts_per_step, &cu_rng);
+            for (int pi = 0; pi < gc.prompts_per_step; pi++) {
+                int tidx = sample_one_level(round_is_replay[(size_t)pi]);
+                for (int g = 0; g < gc.group_size; g++) step_tasks[(size_t)(pi * gc.group_size + g)] = tidx;
+            }
+            uint64_t round_seed = (uint64_t)tc.seed + (uint64_t)step * 10007ULL;
+            rollout_multiturn_continuous(gen, tok, env, step_tasks.data(), B_ro, K_ro,
+                T_max, mc.max_turn_tokens, gc.temperature, gc.top_k, gc.top_p, round_seed,
+                mc.thinking != 0, trajs, false, [](int) {});
+            for (int pi = 0; pi < gc.prompts_per_step; pi++) record_group_stats(trajs, pi, round_is_replay[(size_t)pi]);
+            n_prompts_tried = gc.prompts_per_step;
+            if (mc.dyn_rounds == 1) {
+                int n_mixed = 0;
+                for (int pi = 0; pi < gc.prompts_per_step; pi++) if (is_group_mixed(trajs, pi)) n_mixed++;
+                printf("[MT-GRPO] dyn: 1 round(s), %d levels tried, %d mixed groups kept\n",
+                    gc.prompts_per_step, n_mixed);
+            }
         }
         double t_ro = llm_wall_time() - ts0;
         total_rollout_s += t_ro;
@@ -1021,7 +1058,7 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
         }
         if (mc.replay_prob > 0.0f) {
             printf("[MT-GRPO] replay: %d/%d prompts replayed | buffer=%zu (+%d new, -%d dropped)\n",
-                n_replayed, n_rounds * gc.prompts_per_step, replay.size(), n_replay_new, n_replay_drop);
+                n_replayed, n_prompts_tried, replay.size(), n_replay_new, n_replay_drop);
         }
 
         // 3. Compute group-normalized advantages & aggregate Dungeon diagnostics
@@ -1262,6 +1299,7 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
                 m.sync_fp8_merged_lora(grpo_stream);
                 LLM_CUDA_CHECK(cudaStreamSynchronize(grpo_stream));
             }
+            gen.invalidate_prefix_cache();
         }
         double t_tr = llm_wall_time() - t_tr0;
         total_train_s += t_tr;

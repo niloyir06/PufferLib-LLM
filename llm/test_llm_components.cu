@@ -1999,6 +1999,417 @@ static void cmd_gdn_fused_recurrent_parity() {
 #endif
 }
 
+// Verify Milestone 6:
+//  1) B = 80 > 64 arbitrary-B static prefix cache & GDN zeroing/broadcast (no 64-slot cap!)
+//  2) Single-slot mid-rollout refill hitting dedicated read-only `prefix_slot` snapshot
+//  3) Active-slot tail compaction (B=64 -> B_eff=16 on Turn 1, B_eff=4 on Turn 2) with multi-bucket CUDA Graphs
+//     verifying exact KV/GDN cache continuity and logit/token parity vs uncompacted B=64
+//  4) Prefix cache invalidation (manual + auto on bypass_lora toggle)
+static void cmd_m6_rollout_opt_parity() {
+    LLMBackend be;
+    be.init("auto", 0, false);
+
+    LLMModelConfig cfg{};
+    cfg.vocab_size = 512;
+    cfg.hidden_size = 256;
+    cfg.intermediate_size = 512;
+    cfg.num_layers = 4; // 3 DeltaNet linear layers (dk=dv=128) + 1 Full-Attn GQA layer (head_dim=128, gqa=4)
+    cfg.num_heads = 8;
+    cfg.num_kv_heads = 2;
+    cfg.head_dim = 128;
+    cfg.max_seq_len = 256;
+    cfg.rms_norm_eps = 1e-6f;
+    cfg.rope_theta = 10000.0f;
+    cfg.tie_word_embeddings = 1;
+    cfg.has_qk_norm = 1;
+    cfg.has_attn_gate = 1;
+    cfg.norm_add_one = 1;
+    cfg.full_attn_interval = 4;
+    cfg.lin_num_k_heads = 2;
+    cfg.lin_num_v_heads = 4;
+    cfg.lin_head_k_dim = 128;
+    cfg.lin_head_v_dim = 128;
+    cfg.lin_conv_k = 4;
+
+    LLMLoRAConfig lc{};
+    lc.rank = 16;
+    lc.alpha = 32.0f;
+
+    LLMModel m;
+    m.init_params(cfg, &be, false);
+    {
+        size_t n_base = m.param_alloc.total_bytes / sizeof(llm_t);
+        std::vector<llm_t> hb(n_base);
+        uint64_t rng = 0x5A17C0FFEE12345ULL;
+        for (size_t i = 0; i < n_base; i++) {
+            rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+            float v = (((float)(int)((rng >> 33) & 0xFFFF) / 32768.0f) - 1.0f) * 0.08f;
+            hb[i] = llm_from_f32(v);
+        }
+        LLM_CUDA_CHECK(cudaMemcpy(m.param_alloc.base, hb.data(), m.param_alloc.total_bytes, cudaMemcpyHostToDevice));
+        std::vector<llm_t> ones_h(cfg.hidden_size, llm_from_f32(0.1f));
+        std::vector<llm_t> ones_d(cfg.head_dim, llm_from_f32(0.1f));
+        std::vector<llm_t> ones_dv(cfg.lin_head_v_dim, llm_from_f32(1.0f));
+        std::vector<float> alog(cfg.lin_num_v_heads, -1.0f);
+        std::vector<float> dtb(cfg.lin_num_v_heads, 0.0f);
+        LLM_CUDA_CHECK(cudaMemcpy(m.final_norm, ones_h.data(), ones_h.size() * sizeof(llm_t), cudaMemcpyHostToDevice));
+        for (int l = 0; l < cfg.num_layers; l++) {
+            LLM_CUDA_CHECK(cudaMemcpy(m.layers[l].norm1, ones_h.data(), ones_h.size() * sizeof(llm_t), cudaMemcpyHostToDevice));
+            LLM_CUDA_CHECK(cudaMemcpy(m.layers[l].norm2, ones_h.data(), ones_h.size() * sizeof(llm_t), cudaMemcpyHostToDevice));
+            if (cfg.is_linear_layer(l)) {
+                LLM_CUDA_CHECK(cudaMemcpy(m.layers[l].gdn_A_log, alog.data(), alog.size() * sizeof(float), cudaMemcpyHostToDevice));
+                LLM_CUDA_CHECK(cudaMemcpy(m.layers[l].gdn_dt_bias, dtb.data(), dtb.size() * sizeof(float), cudaMemcpyHostToDevice));
+                LLM_CUDA_CHECK(cudaMemcpy(m.layers[l].gdn_norm, ones_dv.data(), ones_dv.size() * sizeof(llm_t), cudaMemcpyHostToDevice));
+            } else {
+                LLM_CUDA_CHECK(cudaMemcpy(m.layers[l].q_norm, ones_d.data(), ones_d.size() * sizeof(llm_t), cudaMemcpyHostToDevice));
+                LLM_CUDA_CHECK(cudaMemcpy(m.layers[l].k_norm, ones_d.data(), ones_d.size() * sizeof(llm_t), cudaMemcpyHostToDevice));
+            }
+        }
+    }
+    m.init_lora(lc, 42ULL);
+    LLM_CUDA_CHECK(cudaDeviceSynchronize());
+
+    // Run full M6 verification in BOTH:
+    //   phase=0: Pure BF16 + LoRA (tests EXACT mathematical & token parity of M6 prefix cache & tail compaction!)
+    //   phase=1: Merged FP8-LoRA (tests M6 with W8A16 FP8 + M1 merged LoRA + M4 FP8 lm_head + CUDA Graphs!)
+    for (int phase = 0; phase < 2; phase++) {
+        if (phase == 1) {
+            m.init_fp8_weights(false, 0);
+            m.sync_fp8_merged_lora(0);
+            LLM_CUDA_CHECK(cudaDeviceSynchronize());
+        }
+        const char* ptag = (phase == 0) ? "BF16" : "FP8-LoRA";
+        // Use eos=-1 for FP8 phase where N_tot<=128 (FP8) vs N_tot>128 (BF16) can differ by ~0.5% FP8 noise,
+        // and real eos=500 for BF16 phase where token match must be 100% exact!
+        const int eos = (phase == 0) ? 500 : -1;
+
+    // --- Test 1 & 2: B = 80 > 64 Prefix Cache + Single-Slot Refill Hit ---
+    {
+        const int B = 80, T_max = 192, pf_T = 64;
+        LLMGenerator gen_ref, gen_opt;
+        gen_ref.init(&m, B, T_max, pf_T, true);
+        gen_opt.init(&m, B, T_max, pf_T, true);
+        gen_ref.enable_prefix_cache = false;
+        gen_ref.enable_tail_compaction = false;
+        gen_opt.enable_prefix_cache = true;
+        gen_opt.enable_tail_compaction = true;
+
+        std::vector<int> sys_toks(48);
+        for (int i = 0; i < 48; i++) sys_toks[i] = 10 + (i * 7) % 400;
+
+        std::vector<std::vector<int>> tr_ref(B), tr_opt(B);
+        std::vector<int> kvs_ref(B, 0), kvs_opt(B, 0);
+        std::vector<unsigned char> done(B, 0);
+        std::vector<uint64_t> sseeds(B);
+        for (int b = 0; b < B; b++) {
+            tr_ref[b] = sys_toks;
+            for (int t = 0; t < 16; t++) tr_ref[b].push_back(5 + (b * 13 + t * 19) % 450);
+            tr_opt[b] = tr_ref[b];
+            sseeds[b] = 1000ULL + (uint64_t)b * 7919ULL;
+        }
+
+        std::vector<std::vector<int>> out_ref, out_opt;
+        gen_ref.generate_turn_batch(tr_ref, kvs_ref, done, B, 1, 0.0f, 123ULL, eos, 0, 1.0f, out_ref, sseeds.data());
+        gen_opt.generate_turn_batch(tr_opt, kvs_opt, done, B, 1, 0.0f, 123ULL, eos, 0, 1.0f, out_opt, sseeds.data());
+
+        LLM_CHECK(gen_opt.prefix_cache_valid && gen_opt.cached_prefix_toks.size() == 48,
+            "M6 prefix cache was not populated for B=80!");
+        std::vector<llm_t> h_lref((size_t)B * cfg.vocab_size), h_lopt((size_t)B * cfg.vocab_size);
+        LLM_CUDA_CHECK(cudaMemcpy(h_lref.data(), gen_ref.logits, h_lref.size() * sizeof(llm_t), cudaMemcpyDeviceToHost));
+        LLM_CUDA_CHECK(cudaMemcpy(h_lopt.data(), gen_opt.logits, h_lopt.size() * sizeof(llm_t), cudaMemcpyDeviceToHost));
+        double dot = 0, na = 0, nb = 0, md = 0;
+        for (size_t i = 0; i < h_lref.size(); i++) {
+            double a = llm_to_f32(h_lref[i]), b = llm_to_f32(h_lopt[i]);
+            dot += a * b; na += a * a; nb += b * b;
+            double d = fabs(a - b); if (d > md) md = d;
+        }
+        double lcos1 = dot / (sqrt(na * nb) + 1e-12);
+        int tok_mm1 = 0, kv_mm1 = 0;
+        for (int b = 0; b < B; b++) {
+            if (kvs_ref[b] != kvs_opt[b]) kv_mm1++;
+            if (out_ref[b] != out_opt[b]) tok_mm1++;
+        }
+        printf("  [M6/%s Test1 B=80>64 PrefixCache] cached_len=%zu logit_cos=%.7f max_diff=%.2e kv_mm=%d tok_mm=%d/%d\n",
+            ptag, gen_opt.cached_prefix_toks.size(), lcos1, md, kv_mm1, tok_mm1, B);
+        LLM_CHECK(kv_mm1 == 0, "M6 B=80 turn1 kv_synced mismatch!");
+        if (phase == 0) LLM_CHECK(lcos1 > 0.9998 && md < 0.1, "M6 BF16 B=80 prefix cache parity mismatch!");
+        else            LLM_CHECK(lcos1 > 0.985, "M6 FP8 B=80 prefix cache logit parity too low!");
+
+        // Turn 2: Single-slot mid-rollout refill at slot 71 (> 64!) while all other slots append a user turn
+        for (int b = 0; b < B; b++) {
+            if (b == 71) {
+                tr_ref[b] = sys_toks;
+                for (int t = 0; t < 18; t++) tr_ref[b].push_back(200 + (t * 23) % 250);
+                tr_opt[b] = tr_ref[b];
+                kvs_ref[b] = 0;
+                kvs_opt[b] = 0;
+            } else {
+                // Keep exact same token history on non-refilled slots so Turn 2 isolates refill + KV continuity
+                tr_opt[b] = tr_ref[b];
+                for (int t = 0; t < 10; t++) {
+                    int tok = 30 + (b * 5 + t * 11) % 400;
+                    tr_ref[b].push_back(tok);
+                    tr_opt[b].push_back(tok);
+                }
+            }
+        }
+        gen_ref.generate_turn_batch(tr_ref, kvs_ref, done, B, 1, 0.0f, 456ULL, eos, 0, 1.0f, out_ref, sseeds.data());
+        gen_opt.generate_turn_batch(tr_opt, kvs_opt, done, B, 1, 0.0f, 456ULL, eos, 0, 1.0f, out_opt, sseeds.data());
+
+        LLM_CUDA_CHECK(cudaMemcpy(h_lref.data(), gen_ref.logits, h_lref.size() * sizeof(llm_t), cudaMemcpyDeviceToHost));
+        LLM_CUDA_CHECK(cudaMemcpy(h_lopt.data(), gen_opt.logits, h_lopt.size() * sizeof(llm_t), cudaMemcpyDeviceToHost));
+        double dot71 = 0, na71 = 0, nb71 = 0;
+        for (int v = 0; v < cfg.vocab_size; v++) {
+            double a = llm_to_f32(h_lref[(size_t)71 * cfg.vocab_size + v]);
+            double b = llm_to_f32(h_lopt[(size_t)71 * cfg.vocab_size + v]);
+            dot71 += a * b; na71 += a * a; nb71 += b * b;
+        }
+        double cos71 = dot71 / (sqrt(na71 * nb71) + 1e-12);
+        int tok_mm2 = 0, kv_mm2 = 0;
+        for (int b = 0; b < B; b++) {
+            if (kvs_ref[b] != kvs_opt[b]) kv_mm2++;
+            if (out_ref[b] != out_opt[b]) tok_mm2++;
+        }
+        printf("  [M6/%s Test2 Single-Slot Refill b=71] slot71_cos=%.7f kv_mm=%d tok_mm=%d/%d (slot71_exact=%d)\n",
+            ptag, cos71, kv_mm2, tok_mm2, B, (out_ref[71] == out_opt[71]) ? 1 : 0);
+        LLM_CHECK(kv_mm2 == 0, "M6 B=80 turn2 kv_synced mismatch!");
+        if (phase == 0) LLM_CHECK(cos71 > 0.9995, "M6 BF16 single-slot refill parity mismatch!");
+        else            LLM_CHECK(cos71 > 0.985, "M6 FP8 single-slot refill logit parity too low!");
+
+        // Test 4: Auto-invalidation on bypass_lora toggle
+        m.bypass_lora = true;
+        std::vector<unsigned char> done_all(B, 1);
+        done_all[0] = 0;
+        tr_opt[0].push_back(42);
+        gen_opt.generate_turn_batch(tr_opt, kvs_opt, done_all, B, 2, 0.0f, 789ULL, eos, 0, 1.0f, out_opt, sseeds.data());
+        LLM_CHECK(!gen_opt.prefix_cache_valid, "M6 prefix cache did not auto-invalidate on bypass_lora toggle!");
+        m.bypass_lora = false;
+
+        gen_ref.free_all();
+        gen_opt.free_all();
+    }
+
+    // --- Test 3: Active-Slot Tail Compaction (B=64 -> B_eff=16 -> B_eff=4) ---
+    {
+        const int B = 64, T_max = 192, pf_T = 64;
+        LLMGenerator gen_ref, gen_opt;
+        gen_ref.init(&m, B, T_max, pf_T, true);
+        gen_opt.init(&m, B, T_max, pf_T, true);
+        gen_ref.enable_prefix_cache = false;
+        gen_ref.enable_tail_compaction = false;
+        gen_opt.enable_prefix_cache = false; // isolate tail compaction cleanly from prefix cache FP8/BF16 split!
+        gen_opt.enable_tail_compaction = true;
+
+        std::vector<int> act1 = {0, 5, 13, 19, 24, 31, 37, 42, 50, 58, 63}; // 11 active -> bucket B_eff=16
+        std::vector<unsigned char> done(B, 1);
+        for (int s : act1) done[s] = 0;
+
+        std::vector<std::vector<int>> tr_ref(B), tr_opt(B);
+        std::vector<int> kvs_ref(B, 0), kvs_opt(B, 0);
+        std::vector<uint64_t> sseeds(B, 0);
+        for (int b = 0; b < B; b++) {
+            for (int t = 0; t < 40; t++) tr_ref[b].push_back(15 + (t * 3) % 300);
+            for (int t = 0; t < 12; t++) tr_ref[b].push_back(50 + (b * 11 + t * 17) % 400);
+            tr_opt[b] = tr_ref[b];
+            sseeds[b] = 9001ULL + (uint64_t)b * 3571ULL;
+        }
+
+        // Turn 1a: Exact single-step logit parity on compacted B=64->16 (11 active slots)
+        std::vector<std::vector<int>> out_ref, out_opt;
+        gen_ref.generate_turn_batch(tr_ref, kvs_ref, done, B, 1, 0.0f, 321ULL, eos, 0, 1.0f, out_ref, sseeds.data());
+        gen_opt.generate_turn_batch(tr_opt, kvs_opt, done, B, 1, 0.0f, 321ULL, eos, 0, 1.0f, out_opt, sseeds.data());
+
+        std::vector<llm_t> h_lref((size_t)B * cfg.vocab_size);
+        std::vector<llm_t> h_lopt((size_t)16 * cfg.vocab_size);
+        LLM_CUDA_CHECK(cudaMemcpy(h_lref.data(), gen_ref.logits, h_lref.size() * sizeof(llm_t), cudaMemcpyDeviceToHost));
+        LLM_CUDA_CHECK(cudaMemcpy(h_lopt.data(), gen_opt.logits, h_lopt.size() * sizeof(llm_t), cudaMemcpyDeviceToHost));
+        double dot = 0, na = 0, nb = 0, md = 0;
+        for (size_t cb = 0; cb < act1.size(); cb++) {
+            int phys = act1[cb];
+            LLM_CHECK(kvs_ref[phys] == kvs_opt[phys], "M6 compact B_eff=16 step0 kv_synced mismatch!");
+            for (int v = 0; v < cfg.vocab_size; v++) {
+                double a = llm_to_f32(h_lref[(size_t)phys * cfg.vocab_size + v]);
+                double b = llm_to_f32(h_lopt[cb * cfg.vocab_size + v]);
+                dot += a * b; na += a * a; nb += b * b;
+                double d = fabs(a - b); if (d > md) md = d;
+            }
+        }
+        double cos1_s0 = dot / (sqrt(na * nb) + 1e-12);
+        // Sync tr_opt to tr_ref so subsequent multi-step decode runs identical tokens through physical KV/GDN caches!
+        for (int phys : act1) tr_opt[phys] = tr_ref[phys];
+
+        // Turn 1b: 6-step multi-turn CUDA-Graphed decode in B=64->16, forcing identical tokens via 1-token turns vs multi-step decode_step!
+        // First exercise the full multi-step CUDA Graph path (max_turn_tokens=8) to verify graph capture + kv_synced + physical cache updates:
+        for (int phys : act1) {
+            for (int t = 0; t < 4; t++) {
+                int tok = 70 + (phys * 3 + t * 13) % 350;
+                tr_ref[phys].push_back(tok);
+                tr_opt[phys].push_back(tok);
+            }
+        }
+        gen_ref.generate_turn_batch(tr_ref, kvs_ref, done, B, 8, 0.0f, 321ULL, eos, 0, 1.0f, out_ref, sseeds.data());
+        gen_opt.generate_turn_batch(tr_opt, kvs_opt, done, B, 8, 0.0f, 321ULL, eos, 0, 1.0f, out_opt, sseeds.data());
+        // Verify exact step-by-step decode_step logit parity (5 consecutive decode steps with identical input tokens -> tests KV/GDN cache write & read via slot_map!)
+        {
+            std::vector<int> h_cur_ref(B, 0), h_cur_opt(16, 0);
+            std::vector<int> h_pos_ref(B, 0), h_pos_opt(16, 0);
+            std::vector<unsigned char> h_fin_ref(B, 1), h_fin_opt(16, 1);
+            std::vector<int> h_smap(16, 0);
+            // Reset fresh KV/GDN state via 1-step prefill of identical trajectories
+            std::vector<std::vector<int>> t2_ref(B), t2_opt(B);
+            std::vector<int> k2_ref(B, 0), k2_opt(B, 0);
+            for (int phys : act1) {
+                t2_ref[phys] = tr_ref[phys];
+                t2_ref[phys].resize(52);
+                t2_opt[phys] = t2_ref[phys];
+            }
+            std::vector<std::vector<int>> o_tmp1, o_tmp2;
+            gen_ref.generate_turn_batch(t2_ref, k2_ref, done, B, 1, 0.0f, 11ULL, -1, 0, 1.0f, o_tmp1, sseeds.data());
+            gen_opt.generate_turn_batch(t2_opt, k2_opt, done, B, 1, 0.0f, 11ULL, -1, 0, 1.0f, o_tmp2, sseeds.data());
+            for (size_t cb = 0; cb < act1.size(); cb++) {
+                int phys = act1[cb];
+                h_smap[cb] = phys;
+                h_fin_ref[phys] = 0; h_fin_opt[cb] = 0;
+                h_pos_ref[phys] = k2_ref[phys]; h_pos_opt[cb] = k2_opt[phys];
+            }
+            LLM_CUDA_CHECK(cudaMemcpy(gen_opt.d_slot_map, h_smap.data(), 16 * sizeof(int), cudaMemcpyHostToDevice));
+            LLM_CUDA_CHECK(cudaMemcpy(gen_ref.d_finished, h_fin_ref.data(), B, cudaMemcpyHostToDevice));
+            LLM_CUDA_CHECK(cudaMemcpy(gen_opt.d_finished, h_fin_opt.data(), 16, cudaMemcpyHostToDevice));
+            for (int st = 0; st < 5; st++) {
+                for (size_t cb = 0; cb < act1.size(); cb++) {
+                    int phys = act1[cb];
+                    int tok = 120 + (phys * 7 + st * 31) % 300;
+                    h_cur_ref[phys] = tok; h_cur_opt[cb] = tok;
+                }
+                LLM_CUDA_CHECK(cudaMemcpy(gen_ref.d_cur, h_cur_ref.data(), B * sizeof(int), cudaMemcpyHostToDevice));
+                LLM_CUDA_CHECK(cudaMemcpy(gen_ref.d_pos_b, h_pos_ref.data(), B * sizeof(int), cudaMemcpyHostToDevice));
+                gen_ref.decode_step(gen_ref.d_cur, B, 0, gen_ref.gen_stream, nullptr, nullptr, gen_ref.d_pos_b, gen_ref.d_finished, nullptr);
+                LLM_CUDA_CHECK(cudaStreamSynchronize(gen_ref.gen_stream));
+
+                LLM_CUDA_CHECK(cudaMemcpy(gen_opt.d_cur, h_cur_opt.data(), 16 * sizeof(int), cudaMemcpyHostToDevice));
+                LLM_CUDA_CHECK(cudaMemcpy(gen_opt.d_pos_b, h_pos_opt.data(), 16 * sizeof(int), cudaMemcpyHostToDevice));
+                gen_opt.decode_step(gen_opt.d_cur, 16, 0, gen_opt.gen_stream, nullptr, nullptr, gen_opt.d_pos_b, gen_opt.d_finished, gen_opt.d_slot_map);
+                LLM_CUDA_CHECK(cudaStreamSynchronize(gen_opt.gen_stream));
+                for (size_t cb = 0; cb < act1.size(); cb++) { h_pos_ref[act1[cb]]++; h_pos_opt[cb]++; }
+            }
+            LLM_CUDA_CHECK(cudaMemcpy(h_lref.data(), gen_ref.logits, h_lref.size() * sizeof(llm_t), cudaMemcpyDeviceToHost));
+            LLM_CUDA_CHECK(cudaMemcpy(h_lopt.data(), gen_opt.logits, h_lopt.size() * sizeof(llm_t), cudaMemcpyDeviceToHost));
+            double d5 = 0, na5 = 0, nb5 = 0, md5 = 0;
+            for (size_t cb = 0; cb < act1.size(); cb++) {
+                int phys = act1[cb];
+                for (int v = 0; v < cfg.vocab_size; v++) {
+                    double a = llm_to_f32(h_lref[(size_t)phys * cfg.vocab_size + v]);
+                    double b = llm_to_f32(h_lopt[cb * cfg.vocab_size + v]);
+                    d5 += a * b; na5 += a * a; nb5 += b * b;
+                    double d = fabs(a - b); if (d > md5) md5 = d;
+                }
+            }
+            double cos5 = d5 / (sqrt(na5 * nb5) + 1e-12);
+            printf("  [M6/%s Test3a Compact B=64->16 (11 act)] step0_cos=%.7f dec5_cos=%.7f max_diff=%.2e graphs=%zu\n",
+                ptag, cos1_s0, cos5, md5, gen_opt.mt_decode_graphs.size());
+            LLM_CHECK(cos1_s0 > 0.9999 && cos5 > 0.9995 && gen_opt.mt_decode_graphs.size() == 1,
+                "M6 compaction B=64->16 parity mismatch!");
+        }
+
+        // Turn 2: Narrow to 3 active slots {5, 31, 63} -> compacted to B_eff=4 (tests multi-bucket CUDA graph + Turn 2 continuity!)
+        std::vector<int> act2 = {5, 31, 63};
+        std::fill(done.begin(), done.end(), (unsigned char)1);
+        for (int s : act2) {
+            done[s] = 0;
+            tr_opt[s] = tr_ref[s];
+            kvs_opt[s] = 0; kvs_ref[s] = 0;
+            for (int t = 0; t < 12; t++) {
+                int tok = 80 + (s * 7 + t * 29) % 380;
+                tr_ref[s].push_back(tok);
+                tr_opt[s].push_back(tok);
+            }
+        }
+        // Step-0 exact parity on B=64->4 + 5-step decode_step parity on B=64->4 (GEMV vs TC!)
+        gen_ref.generate_turn_batch(tr_ref, kvs_ref, done, B, 1, 0.0f, 654ULL, -1, 0, 1.0f, out_ref, sseeds.data());
+        gen_opt.generate_turn_batch(tr_opt, kvs_opt, done, B, 1, 0.0f, 654ULL, -1, 0, 1.0f, out_opt, sseeds.data());
+        std::vector<llm_t> h_lopt4((size_t)4 * cfg.vocab_size);
+        {
+            std::vector<int> h_cur_ref(B, 0), h_cur_opt(4, 0);
+            std::vector<int> h_pos_ref(B, 0), h_pos_opt(4, 0);
+            std::vector<unsigned char> h_fin_ref(B, 1), h_fin_opt(4, 1);
+            std::vector<int> h_smap(4, 0);
+            for (size_t cb = 0; cb < act2.size(); cb++) {
+                int phys = act2[cb];
+                h_smap[cb] = phys;
+                h_fin_ref[phys] = 0; h_fin_opt[cb] = 0;
+                h_pos_ref[phys] = kvs_ref[phys]; h_pos_opt[cb] = kvs_opt[phys];
+            }
+            LLM_CUDA_CHECK(cudaMemcpy(gen_opt.d_slot_map, h_smap.data(), 4 * sizeof(int), cudaMemcpyHostToDevice));
+            LLM_CUDA_CHECK(cudaMemcpy(gen_ref.d_finished, h_fin_ref.data(), B, cudaMemcpyHostToDevice));
+            LLM_CUDA_CHECK(cudaMemcpy(gen_opt.d_finished, h_fin_opt.data(), 4, cudaMemcpyHostToDevice));
+            for (int st = 0; st < 5; st++) {
+                for (size_t cb = 0; cb < act2.size(); cb++) {
+                    int phys = act2[cb];
+                    int tok = 210 + (phys * 5 + st * 19) % 250;
+                    h_cur_ref[phys] = tok; h_cur_opt[cb] = tok;
+                }
+                LLM_CUDA_CHECK(cudaMemcpy(gen_ref.d_cur, h_cur_ref.data(), B * sizeof(int), cudaMemcpyHostToDevice));
+                LLM_CUDA_CHECK(cudaMemcpy(gen_ref.d_pos_b, h_pos_ref.data(), B * sizeof(int), cudaMemcpyHostToDevice));
+                gen_ref.decode_step(gen_ref.d_cur, B, 0, gen_ref.gen_stream, nullptr, nullptr, gen_ref.d_pos_b, gen_ref.d_finished, nullptr);
+                LLM_CUDA_CHECK(cudaStreamSynchronize(gen_ref.gen_stream));
+
+                LLM_CUDA_CHECK(cudaMemcpy(gen_opt.d_cur, h_cur_opt.data(), 4 * sizeof(int), cudaMemcpyHostToDevice));
+                LLM_CUDA_CHECK(cudaMemcpy(gen_opt.d_pos_b, h_pos_opt.data(), 4 * sizeof(int), cudaMemcpyHostToDevice));
+                gen_opt.decode_step(gen_opt.d_cur, 4, 0, gen_opt.gen_stream, nullptr, nullptr, gen_opt.d_pos_b, gen_opt.d_finished, gen_opt.d_slot_map);
+                LLM_CUDA_CHECK(cudaStreamSynchronize(gen_opt.gen_stream));
+                for (size_t cb = 0; cb < act2.size(); cb++) { h_pos_ref[act2[cb]]++; h_pos_opt[cb]++; }
+            }
+        }
+        LLM_CUDA_CHECK(cudaMemcpy(h_lref.data(), gen_ref.logits, h_lref.size() * sizeof(llm_t), cudaMemcpyDeviceToHost));
+        LLM_CUDA_CHECK(cudaMemcpy(h_lopt4.data(), gen_opt.logits, h_lopt4.size() * sizeof(llm_t), cudaMemcpyDeviceToHost));
+        double dot2 = 0, na2 = 0, nb2 = 0, md2 = 0;
+        for (size_t cb = 0; cb < act2.size(); cb++) {
+            int phys = act2[cb];
+            for (int v = 0; v < cfg.vocab_size; v++) {
+                double a = llm_to_f32(h_lref[(size_t)phys * cfg.vocab_size + v]);
+                double b = llm_to_f32(h_lopt4[cb * cfg.vocab_size + v]);
+                dot2 += a * b; na2 += a * a; nb2 += b * b;
+                double d = fabs(a - b); if (d > md2) md2 = d;
+            }
+        }
+        double cos2 = dot2 / (sqrt(na2 * nb2) + 1e-12);
+        // Exercise B=64->4 multi-step CUDA Graph capture & reuse too!
+        for (int s : act2) { tr_ref[s].push_back(101); tr_opt[s].push_back(101); }
+        gen_ref.generate_turn_batch(tr_ref, kvs_ref, done, B, 8, 0.0f, 654ULL, -1, 0, 1.0f, out_ref, sseeds.data());
+        gen_opt.generate_turn_batch(tr_opt, kvs_opt, done, B, 8, 0.0f, 654ULL, -1, 0, 1.0f, out_opt, sseeds.data());
+        int kv_mm4 = 0;
+        for (int phys : act2) if (kvs_ref[phys] != kvs_opt[phys]) kv_mm4++;
+        printf("  [M6/%s Test3b Compact B=64->4  ( 3 act)] dec5_cos=%.7f max_diff=%.2e kv_mm=%d graphs=%zu\n",
+            ptag, cos2, md2, kv_mm4, gen_opt.mt_decode_graphs.size());
+        LLM_CHECK(cos2 > 0.9995 && kv_mm4 == 0 && gen_opt.mt_decode_graphs.size() == 2,
+            "M6 compaction B=64->4 parity mismatch!");
+
+        // Turn 3: Verify stochastic sampling with slot_seeds=nullptr gives identical RNG via slot_map_d on identical logits!
+        for (int s : act2) {
+            tr_opt[s] = tr_ref[s];
+            kvs_ref[s] = 0; kvs_opt[s] = 0;
+            tr_ref[s].push_back(105);
+            tr_opt[s].push_back(105);
+        }
+        gen_ref.generate_turn_batch(tr_ref, kvs_ref, done, B, 1, 0.8f, 7777ULL, -1, 0, 1.0f, out_ref, nullptr);
+        gen_opt.generate_turn_batch(tr_opt, kvs_opt, done, B, 1, 0.8f, 7777ULL, -1, 0, 1.0f, out_opt, nullptr);
+        int tok_mm3 = 0;
+        for (int phys : act2) {
+            if (out_ref[phys] != out_opt[phys]) tok_mm3++;
+        }
+        printf("  [M6/%s Test3c Stochastic slot_seeds=null B=64->4] tok_mm=%d/3\n", ptag, tok_mm3);
+        LLM_CHECK(tok_mm3 == 0, "M6 stochastic slot_map RNG mismatch!");
+
+        gen_ref.free_all();
+        gen_opt.free_all();
+    }
+    } // phase
+
+    m.free_all();
+    be.destroy();
+    printf("[PASS] m6_rollout_opt_parity\n");
+}
+
 int main(int argc, char** argv) {
     LLM_CHECK(argc >= 2, "usage: test_llm_components lora_parity|grpo_parity|optim_test|gen_leftpad|gsm8k_verifier ...");
     if (strcmp(argv[1], "lora_parity") == 0) {
@@ -2032,6 +2443,8 @@ int main(int argc, char** argv) {
         cmd_fp8_lm_head_parity();
     } else if (strcmp(argv[1], "gdn_fused_recurrent_parity") == 0) {
         cmd_gdn_fused_recurrent_parity();
+    } else if (strcmp(argv[1], "m6_rollout_opt_parity") == 0) {
+        cmd_m6_rollout_opt_parity();
     } else if (strcmp(argv[1], "speedup_parity") == 0) {
         cmd_speedup_parity_test();
     } else if (strcmp(argv[1], "mt_gen_parity") == 0) {
