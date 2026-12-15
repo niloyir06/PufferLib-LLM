@@ -1211,29 +1211,7 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
         bool skip_zero_grad = (!any_nonzero_adv && (!use_kl || opt.step_count == 0));
         bool need_old_lp = (gc.grpo_epochs > 1);
         if (total_valid_toks > 0.0 && !skip_zero_grad) {
-            // 5a. Live-policy old_lp (ONLY needed when grpo_epochs > 1; at ep=1 weights are identical -> ratio==1.0!)
-            if (need_old_lp) {
-                for (int mb = 0; mb < num_packed_mb; mb++) {
-                    int n_act = mb_act_cnt[(size_t)mb];
-                    if (n_act == 0) continue;
-                    int T_run = mb_T_run[(size_t)mb];
-                    size_t N_run = (size_t)B_tr * (size_t)T_run;
-                    size_t off = (size_t)mb * N_mb;
-                    int aoff = mb_act_off[(size_t)mb];
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_full_tok.data() + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_doc, h_full_doc.data() + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_pos, h_full_pos.data() + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_idx, h_act_idx.data() + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_tgt, h_act_tgt.data() + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_msk, h_act_msk.data() + aoff, (size_t)n_act * sizeof(float), cudaMemcpyHostToDevice, grpo_stream));
-                    if (T_run == T_max && fwd_layers_exec) LLM_CUDA_CHECK(cudaGraphLaunch(fwd_layers_exec, grpo_stream));
-                    else m.layers_forward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
-                    model_lm_head_logprobs_active(m, d_act_idx, d_act_tgt, d_act_msk,
-                        d_olp_all + aoff, n_act, inv_T, grpo_stream);
-                }
-            }
-
-            // 5b. Reference-policy logprobs
+            // 5a. Reference-policy logprobs (old_lp is captured directly in ep==0 -> eliminates 1 full forward pass!)
             if (d_ref_all) {
                 if (lc.enabled()) m.bypass_lora = true;
                 else m.rebase_params(ref_param_base);
@@ -1284,9 +1262,10 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
                     if (T_run == T_max && fwd_layers_exec) LLM_CUDA_CHECK(cudaGraphLaunch(fwd_layers_exec, grpo_stream));
                     else m.layers_forward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
                     model_lm_head_grpo_bwd_active(m, d_act_idx, d_act_tgt, d_act_msk,
-                        need_old_lp ? (d_olp_all + aoff) : nullptr, d_ref_all ? (d_ref_all + aoff) : nullptr,
+                        (need_old_lp && ep > 0) ? (d_olp_all + aoff) : nullptr, d_ref_all ? (d_ref_all + aoff) : nullptr,
                         d_act_adv, d_metrics, n_act, (int)N_run, inv_T, gc.clip_eps, gc.kl_coef,
-                        grad_scale, nullptr, grpo_stream);
+                        grad_scale, nullptr, grpo_stream,
+                        (need_old_lp && ep == 0) ? (d_olp_all + aoff) : nullptr);
                     if (T_run == T_max && bwd_layers_exec) LLM_CUDA_CHECK(cudaGraphLaunch(bwd_layers_exec, grpo_stream));
                     else m.layers_backward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
                 }

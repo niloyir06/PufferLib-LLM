@@ -272,7 +272,8 @@ __global__ void llm_grpo_chunk_bwd_kernel(
         const float* __restrict__ adv,
         float* __restrict__ metrics_out,
         int C, int V, float inv_T, float clip_eps, float kl_coef,
-        float grad_scale_val, const float* __restrict__ grad_scale_d) {
+        float grad_scale_val, const float* __restrict__ grad_scale_d,
+        float* __restrict__ save_lp_out = nullptr) {
     __shared__ float smem[32];
 #if !defined(LLM_PRECISION_FLOAT)
     __shared__ float smem2[32];
@@ -286,6 +287,7 @@ __global__ void llm_grpo_chunk_bwd_kernel(
     llm_t* row = logits + (long)r * V;
 
     if (!valid) {
+        if (threadIdx.x == 0 && save_lp_out) save_lp_out[r] = 0.0f;
 #if !defined(LLM_PRECISION_FLOAT)
         if ((V & 7) == 0) {
             uint4 z = make_uint4(0, 0, 0, 0);
@@ -332,6 +334,7 @@ __global__ void llm_grpo_chunk_bwd_kernel(
         float lse_nat = (m_blk + log2f(s_blk)) * (1.0f / LLM_LOG2E);
         float inv_s = 1.0f / s_blk;
         float cur_lp = __bfloat162float(row[tgt]) * inv_T - lse_nat;
+        if (threadIdx.x == 0 && save_lp_out) save_lp_out[r] = cur_lp;
 
         float a = adv[r];
         float olp = old_lp ? old_lp[r] : cur_lp;
@@ -389,6 +392,7 @@ __global__ void llm_grpo_chunk_bwd_kernel(
     float lse = max_v + logf(sum_e);
     float inv_sum = 1.0f / sum_e;
     float cur_lp = llm_to_f32(row[tgt]) * inv_T - lse;
+    if (threadIdx.x == 0 && save_lp_out) save_lp_out[r] = cur_lp;
 
     float a = adv[r];
     float olp = old_lp ? old_lp[r] : cur_lp;
@@ -453,11 +457,13 @@ static void model_lm_head_logprobs_active(LLMModel& m, const int* active_idx_d,
 }
 
 // Sparse active-token GRPO + Schulman KL LM-head backward (100% mathematically equivalent to full lm_head!).
+// Optional `save_lp_out_d` saves exact `cur_lp` during ep=0 so Pass 5a (separate old_lp forward pass) is eliminated!
 static void model_lm_head_grpo_bwd_active(LLMModel& m,
         const int* active_idx_d, const int* active_tgt_d, const float* active_msk_d,
         const float* old_lp_d, const float* ref_lp_d, const float* adv_d,
         float* metrics_d, int n_act, int N, float inv_T, float clip_eps, float kl_coef,
-        float grad_scale_val, const float* grad_scale_d, cudaStream_t stream) {
+        float grad_scale_val, const float* grad_scale_d, cudaStream_t stream,
+        float* save_lp_out_d = nullptr) {
     int H = m.cfg.hidden_size, V = m.cfg.vocab_size;
     LLM_CUDA_CHECK(cudaMemsetAsync(m.tmp_h, 0, (size_t)N * H * sizeof(llm_t), stream));
     if (n_act <= 0) return;
@@ -468,7 +474,8 @@ static void model_lm_head_grpo_bwd_active(LLMModel& m,
         llm_grpo_chunk_bwd_kernel<<<cn, 512, 0, stream>>>(
             m.logits_chunk, active_tgt_d + c, active_msk_d ? (active_msk_d + c) : nullptr,
             old_lp_d ? (old_lp_d + c) : nullptr, ref_lp_d ? (ref_lp_d + c) : nullptr, adv_d + c, metrics_d,
-            cn, V, inv_T, clip_eps, kl_coef, grad_scale_val, grad_scale_d);
+            cn, V, inv_T, clip_eps, kl_coef, grad_scale_val, grad_scale_d,
+            save_lp_out_d ? (save_lp_out_d + c) : nullptr);
         m.be->linear_bwd_dx(m.logits_chunk, m.lm_head, m.act_dh_chunk, cn, V, H, stream);
         llm_scatter_rows_kernel<<<cn, 256, 0, stream>>>(m.tmp_h, m.act_dh_chunk, active_idx_d + c, cn, H);
         if (m.d_lm_head) {
@@ -872,31 +879,9 @@ static void run_grpo(const char* model_path, const char* prompts_path, const cha
         }
 
         double t_tr0 = llm_wall_time();
-        // 4a. Compute exact old_lp ONLY when grpo_epochs > 1 (at ep=1 weights haven't changed -> ratio==1.0000 identically!)
+        // 4a. Reference policy logprobs (LoRA: bypass_lora; Full: frozen ref_param_base for BOTH layers & lm_head!)
+        //     Note: old_lp is captured directly during ep==0 (bit-identical, eliminates an entire forward pass!).
         bool need_old_lp = (gc.grpo_epochs > 1);
-        if (need_old_lp) {
-            for (int mb = 0; mb < num_packed_mb; mb++) {
-                int n_act = mb_act_cnt[mb];
-                if (n_act == 0) continue;
-                size_t off = (size_t)mb * N_mb;
-                int aoff = mb_act_off[mb];
-                LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_full_tok + off, N_mb * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                LLM_CUDA_CHECK(cudaMemcpyAsync(d_doc, h_full_doc + off, N_mb * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                LLM_CUDA_CHECK(cudaMemcpyAsync(d_pos, h_full_pos + off, N_mb * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_idx, h_act_idx + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_tgt, h_act_tgt + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_msk, h_act_msk + aoff, (size_t)n_act * sizeof(float), cudaMemcpyHostToDevice, grpo_stream));
-                if (grpo_fwd_layers_exec) {
-                    LLM_CUDA_CHECK(cudaGraphLaunch(grpo_fwd_layers_exec, grpo_stream));
-                } else {
-                    m.layers_forward(d_tok, B_tr, T_full, grpo_stream, d_doc, d_pos);
-                }
-                model_lm_head_logprobs_active(m, d_act_idx, d_act_tgt, d_act_msk,
-                    d_olp_all + aoff, n_act, inv_T, grpo_stream);
-            }
-        }
-
-        // 4b. Reference policy logprobs (LoRA: bypass_lora; Full: frozen ref_param_base for BOTH layers & lm_head!)
         if (d_ref_all) {
             if (lc.enabled()) m.bypass_lora = true;
             else m.rebase_params(ref_param_base);
@@ -951,9 +936,10 @@ static void run_grpo(const char* model_path, const char* prompts_path, const cha
                     m.layers_forward(d_tok, B_tr, T_full, grpo_stream, d_doc, d_pos);
                 }
                 model_lm_head_grpo_bwd_active(m, d_act_idx, d_act_tgt, d_act_msk,
-                    need_old_lp ? (d_olp_all + aoff) : nullptr, d_ref_all ? (d_ref_all + aoff) : nullptr,
+                    (need_old_lp && ep > 0) ? (d_olp_all + aoff) : nullptr, d_ref_all ? (d_ref_all + aoff) : nullptr,
                     d_act_adv, d_metrics, n_act, (int)N_mb, inv_T, gc.clip_eps, gc.kl_coef,
-                    grad_scale, nullptr, grpo_stream);
+                    grad_scale, nullptr, grpo_stream,
+                    (need_old_lp && ep == 0) ? (d_olp_all + aoff) : nullptr);
                 if (grpo_bwd_layers_exec) {
                     LLM_CUDA_CHECK(cudaGraphLaunch(grpo_bwd_layers_exec, grpo_stream));
                 } else {

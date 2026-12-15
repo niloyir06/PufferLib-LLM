@@ -1097,18 +1097,17 @@ static void cmd_speedup_parity_test() {
         LLM_CUDA_CHECK(cudaMemcpy(hu_olp, du_olp, 2 * T * sizeof(float), cudaMemcpyDeviceToHost));
         LLM_CUDA_CHECK(cudaMemcpy(hu_met, d_met, 3 * sizeof(float), cudaMemcpyDeviceToHost));
 
-        // Packed + Active-token old_lp, ref_lp, and GRPO backward
-        m.layers_forward(dp_tok, 1, T, 0, dp_doc, dp_pos);
-        model_lm_head_logprobs_active(m, dp_aidx, dp_atgt, dp_amsk, dp_olp, n_act, inv_T, 0);
+        // Packed + Active-token ref_lp, and GRPO backward capturing old_lp in-place (T1: 0 redundant old_lp pass!)
         m.bypass_lora = true;
         m.layers_forward(dp_tok, 1, T, 0, dp_doc, dp_pos);
         model_lm_head_logprobs_active(m, dp_aidx, dp_atgt, dp_amsk, dp_rlp, n_act, inv_T, 0);
         m.bypass_lora = false;
         m.zero_grads(0);
         LLM_CUDA_CHECK(cudaMemset(d_met, 0, 3 * sizeof(float)));
+        LLM_CUDA_CHECK(cudaMemset(dp_olp, 0, n_act * sizeof(float)));
         m.layers_forward(dp_tok, 1, T, 0, dp_doc, dp_pos);
-        model_lm_head_grpo_bwd_active(m, dp_aidx, dp_atgt, dp_amsk, dp_olp, dp_rlp, dp_aadv, d_met,
-            n_act, T, inv_T, 0.2f, 0.04f, gscale, nullptr, 0);
+        model_lm_head_grpo_bwd_active(m, dp_aidx, dp_atgt, dp_amsk, nullptr, dp_rlp, dp_aadv, d_met,
+            n_act, T, inv_T, 0.2f, 0.04f, gscale, nullptr, 0, dp_olp);
         m.layers_backward(dp_tok, 1, T, 0, dp_doc, dp_pos);
         float* g_packed = (float*)malloc(ng * sizeof(float));
         float hp_olp[T], hp_met[3];
