@@ -1827,6 +1827,178 @@ static void cmd_fp8_lm_head_parity() {
 #endif
 }
 
+// Verify Milestone 5: Zero-Shuffle Multi-Column Pure-FMA GDN Recurrent + Fused Gated-RMSNorm vs 2-kernel reference
+static void cmd_gdn_fused_recurrent_parity() {
+#if defined(LLM_PRECISION_FLOAT)
+    printf("[SKIP] gdn_fused_recurrent_parity (BF16 only)\n");
+#else
+    LLMBackend be;
+    be.init("auto", 0, false);
+
+    // Exact Qwen3.5-4B DeltaNet shape: B=64, nk=16, nv=32, dk=128, dv=128
+    const int B = 64, nk = 16, nv = 32, dk = 128, dv = 128;
+    const int key_dim = nk * dk, val_dim = nv * dv, conv_dim = 2 * key_dim + val_dim;
+    const int in_all_dim = conv_dim + val_dim + 2 * nv;
+
+    uint64_t rng = 0xCAFEBABE55551234ULL;
+    auto next_f = [&]() {
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        return (((float)(int)((rng >> 33) & 0xFFFF) / 32768.0f) - 1.0f) * 0.5f;
+    };
+
+    int test_max_cls[4] = {1, 24, 64, 96};
+    for (int max_cl : test_max_cls) {
+        std::vector<int> h_off(B), h_len(B);
+        std::vector<unsigned char> h_fin(B, 0);
+        int N_tot = 0;
+        for (int b = 0; b < B; b++) {
+            int cl = (max_cl == 1) ? 1 : ((b % 8 == 0) ? 0 : ((b % 8 == 1) ? 7 : ((b % 8 == 2) ? (max_cl / 2) : max_cl)));
+            if (max_cl == 1 && b % 8 == 0) h_fin[b] = 1;
+            h_off[b] = N_tot;
+            h_len[b] = cl;
+            N_tot += cl;
+        }
+        size_t conv_n = (size_t)N_tot * conv_dim;
+        size_t all_n  = (size_t)N_tot * in_all_dim;
+        size_t o_n    = (size_t)N_tot * val_dim;
+        size_t st_n   = (size_t)B * nv * dk * dv;
+
+        std::vector<__nv_bfloat16> h_conv(conv_n), h_all(all_n), h_w(dv);
+        std::vector<float> h_alog(nv), h_dtb(nv);
+        std::vector<llm_gdn_state_t> h_S0(st_n);
+        for (size_t i = 0; i < conv_n; i++) h_conv[i] = llm_from_f32(next_f());
+        for (size_t i = 0; i < all_n; i++)  h_all[i]  = llm_from_f32(next_f());
+        for (int i = 0; i < dv; i++) h_w[i] = llm_from_f32(0.8f + 0.2f * next_f());
+        for (int i = 0; i < nv; i++) { h_alog[i] = -1.5f + 0.3f * next_f(); h_dtb[i] = -0.2f + 0.2f * next_f(); }
+        for (size_t i = 0; i < st_n; i++) h_S0[i] = __float2half(next_f() * 0.25f);
+
+        __nv_bfloat16 *d_conv = nullptr, *d_all = nullptr, *d_w = nullptr, *d_O_ref = nullptr, *d_O_v2 = nullptr, *d_O_v4 = nullptr;
+        float *d_alog = nullptr, *d_dtb = nullptr;
+        llm_gdn_state_t *d_S_ref = nullptr, *d_S_v2 = nullptr, *d_S_v4 = nullptr;
+        int *d_off = nullptr, *d_len = nullptr;
+        unsigned char *d_fin = nullptr;
+        LLM_CUDA_CHECK(cudaMalloc(&d_conv, conv_n * sizeof(__nv_bfloat16)));
+        LLM_CUDA_CHECK(cudaMalloc(&d_all,  all_n  * sizeof(__nv_bfloat16)));
+        LLM_CUDA_CHECK(cudaMalloc(&d_w,    dv     * sizeof(__nv_bfloat16)));
+        LLM_CUDA_CHECK(cudaMalloc(&d_O_ref, o_n   * sizeof(__nv_bfloat16)));
+        LLM_CUDA_CHECK(cudaMalloc(&d_O_v2,  o_n   * sizeof(__nv_bfloat16)));
+        LLM_CUDA_CHECK(cudaMalloc(&d_O_v4,  o_n   * sizeof(__nv_bfloat16)));
+        LLM_CUDA_CHECK(cudaMalloc(&d_alog, nv     * sizeof(float)));
+        LLM_CUDA_CHECK(cudaMalloc(&d_dtb,  nv     * sizeof(float)));
+        LLM_CUDA_CHECK(cudaMalloc(&d_S_ref, st_n  * sizeof(llm_gdn_state_t)));
+        LLM_CUDA_CHECK(cudaMalloc(&d_S_v2,  st_n  * sizeof(llm_gdn_state_t)));
+        LLM_CUDA_CHECK(cudaMalloc(&d_S_v4,  st_n  * sizeof(llm_gdn_state_t)));
+        LLM_CUDA_CHECK(cudaMalloc(&d_off, B * sizeof(int)));
+        LLM_CUDA_CHECK(cudaMalloc(&d_len, B * sizeof(int)));
+        LLM_CUDA_CHECK(cudaMalloc(&d_fin, B));
+        LLM_CUDA_CHECK(cudaMemcpy(d_conv, h_conv.data(), conv_n * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(d_all,  h_all.data(),  all_n  * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(d_w,    h_w.data(),    dv     * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(d_alog, h_alog.data(), nv     * sizeof(float), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(d_dtb,  h_dtb.data(),  nv     * sizeof(float), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(d_S_ref, h_S0.data(),  st_n   * sizeof(llm_gdn_state_t), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(d_S_v2,  h_S0.data(),  st_n   * sizeof(llm_gdn_state_t), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(d_S_v4,  h_S0.data(),  st_n   * sizeof(llm_gdn_state_t), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(d_off, h_off.data(), B * sizeof(int), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(d_len, h_len.data(), B * sizeof(int), cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemcpy(d_fin, h_fin.data(), B, cudaMemcpyHostToDevice));
+        LLM_CUDA_CHECK(cudaMemset(d_O_ref, 0, o_n * sizeof(__nv_bfloat16)));
+        LLM_CUDA_CHECK(cudaMemset(d_O_v2,  0, o_n * sizeof(__nv_bfloat16)));
+        LLM_CUDA_CHECK(cudaMemset(d_O_v4,  0, o_n * sizeof(__nv_bfloat16)));
+
+        const __nv_bfloat16* d_z  = d_all + conv_dim;
+        const __nv_bfloat16* d_ba = d_all + conv_dim + val_dim;
+
+        auto run_ref = [&]() {
+            if (max_cl == 1) {
+                launch_llm_gdn_recurrent(d_O_ref, d_S_ref, d_conv, d_ba, d_alog, d_dtb, nullptr, nullptr, B, nk, nv, dk, dv, 0, d_fin, in_all_dim);
+                llm_gdn_rmsnorm_gated_fwd_flat_kernel<<<(B * nv + 7) / 8, 256>>>(d_O_ref, d_O_ref, d_z, d_w, B, nv, dv, 1e-6f, in_all_dim);
+            } else {
+                launch_llm_gdn_recurrent(d_O_ref, d_S_ref, d_conv, d_ba, d_alog, d_dtb, d_off, d_len, B, nk, nv, dk, dv, 0, nullptr, in_all_dim);
+                llm_gdn_rmsnorm_gated_fwd_flat_kernel<<<(N_tot * nv + 7) / 8, 256>>>(d_O_ref, d_O_ref, d_z, d_w, N_tot, nv, dv, 1e-6f, in_all_dim);
+            }
+        };
+        auto run_v2 = [&]() {
+            if (max_cl == 1) {
+                llm_gdn_recurrent_v2_d128_kernel<2, false><<<dim3(B * nv, 2), 128>>>(d_O_v2, d_S_v2, d_conv, nullptr, d_ba, d_alog, d_dtb, nullptr, nullptr, nullptr, B, nk, nv, 1e-6f, d_fin, in_all_dim);
+                llm_gdn_rmsnorm_gated_fwd_flat_kernel<<<(B * nv + 7) / 8, 256>>>(d_O_v2, d_O_v2, d_z, d_w, B, nv, dv, 1e-6f, in_all_dim);
+            } else {
+                llm_gdn_recurrent_v2_d128_kernel<2, false><<<dim3(B * nv, 2), 128>>>(d_O_v2, d_S_v2, d_conv, nullptr, d_ba, d_alog, d_dtb, nullptr, d_off, d_len, B, nk, nv, 1e-6f, nullptr, in_all_dim);
+                llm_gdn_rmsnorm_gated_fwd_flat_kernel<<<(N_tot * nv + 7) / 8, 256>>>(d_O_v2, d_O_v2, d_z, d_w, N_tot, nv, dv, 1e-6f, in_all_dim);
+            }
+        };
+        auto run_v4 = [&]() {
+            if (max_cl == 1) {
+                launch_llm_gdn_recurrent_fused_d128(d_O_v4, d_S_v4, d_conv, d_z, d_ba, d_alog, d_dtb, d_w, nullptr, nullptr, B, nk, nv, 1e-6f, 0, d_fin, in_all_dim);
+            } else {
+                launch_llm_gdn_recurrent_fused_d128(d_O_v4, d_S_v4, d_conv, d_z, d_ba, d_alog, d_dtb, d_w, d_off, d_len, B, nk, nv, 1e-6f, 0, nullptr, in_all_dim);
+            }
+        };
+
+        run_ref(); run_v2(); run_v4();
+        LLM_CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<__nv_bfloat16> hO_ref(o_n), hO_v2(o_n), hO_v4(o_n);
+        std::vector<llm_gdn_state_t> hS_ref(st_n), hS_v2(st_n), hS_v4(st_n);
+        LLM_CUDA_CHECK(cudaMemcpy(hO_ref.data(), d_O_ref, o_n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        LLM_CUDA_CHECK(cudaMemcpy(hO_v2.data(),  d_O_v2,  o_n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        LLM_CUDA_CHECK(cudaMemcpy(hO_v4.data(),  d_O_v4,  o_n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        LLM_CUDA_CHECK(cudaMemcpy(hS_ref.data(), d_S_ref, st_n * sizeof(llm_gdn_state_t), cudaMemcpyDeviceToHost));
+        LLM_CUDA_CHECK(cudaMemcpy(hS_v2.data(),  d_S_v2,  st_n * sizeof(llm_gdn_state_t), cudaMemcpyDeviceToHost));
+        LLM_CUDA_CHECK(cudaMemcpy(hS_v4.data(),  d_S_v4,  st_n * sizeof(llm_gdn_state_t), cudaMemcpyDeviceToHost));
+
+        double o_dot = 0, o_na = 0, o_nb = 0, o_md = 0, o_md2 = 0;
+        for (int b = 0; b < B; b++) {
+            if ((max_cl == 1 && h_fin[b]) || h_len[b] == 0) continue;
+            for (int t = 0; t < h_len[b]; t++) {
+                size_t row = (size_t)(h_off[b] + t) * val_dim;
+                for (int i = 0; i < val_dim; i++) {
+                    double a = llm_to_f32(hO_ref[row + i]), f2 = llm_to_f32(hO_v2[row + i]), fb = llm_to_f32(hO_v4[row + i]);
+                    o_dot += a * fb; o_na += a * a; o_nb += fb * fb;
+                    double d = fabs(a - fb); if (d > o_md) o_md = d;
+                    double d2 = fabs(a - f2); if (d2 > o_md2) o_md2 = d2;
+                }
+            }
+        }
+        double o_cos = o_dot / (sqrt(o_na * o_nb) + 1e-12);
+        double s_md = 0, s_md2 = 0;
+        for (size_t i = 0; i < st_n; i++) {
+            double r = (double)__half2float(hS_ref[i]);
+            double d = fabs(r - (double)__half2float(hS_v4[i]));
+            double d2 = fabs(r - (double)__half2float(hS_v2[i]));
+            if (d > s_md) s_md = d;
+            if (d2 > s_md2) s_md2 = d2;
+        }
+        LLM_CHECK(o_md2 < 1e-2 && s_md2 < 1e-3, "M5 BV64 GDN parity mismatch!");
+
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0); cudaEventCreate(&e1);
+        const int ITERS = 20;
+        auto bench = [&](auto fn) {
+            cudaEventRecord(e0);
+            for (int it = 0; it < ITERS; it++) fn();
+            cudaEventRecord(e1); cudaEventSynchronize(e1);
+            float ms = 0; cudaEventElapsedTime(&ms, e0, e1);
+            return ms / ITERS;
+        };
+        float ms_ref = bench(run_ref);
+        float ms_v2  = bench(run_v2);
+        float ms_v4  = bench(run_v4);
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+
+        printf("  [M5 v2 GDN B=64 cl=%2d] O_cos=%.7f O_max=%.2e S_max=%.2e | ref=%.3fms | BV64=%.3fms(%.2fx) | BV128_fused=%.3fms(%.2fx)\n",
+            max_cl, o_cos, o_md, s_md, ms_ref, ms_v2, ms_ref / (ms_v2 + 1e-6f), ms_v4, ms_ref / (ms_v4 + 1e-6f));
+        LLM_CHECK(o_cos > 0.999999 && o_md < 1e-2 && s_md < 1e-3, "M5 v2 GDN parity mismatch!");
+
+        cudaFree(d_conv); cudaFree(d_all); cudaFree(d_w); cudaFree(d_O_ref); cudaFree(d_O_v2); cudaFree(d_O_v4);
+        cudaFree(d_alog); cudaFree(d_dtb); cudaFree(d_S_ref); cudaFree(d_S_v2); cudaFree(d_S_v4);
+        cudaFree(d_off); cudaFree(d_len); cudaFree(d_fin);
+    }
+    be.destroy();
+    printf("[PASS] gdn_fused_recurrent_parity\n");
+#endif
+}
+
 int main(int argc, char** argv) {
     LLM_CHECK(argc >= 2, "usage: test_llm_components lora_parity|grpo_parity|optim_test|gen_leftpad|gsm8k_verifier ...");
     if (strcmp(argv[1], "lora_parity") == 0) {
@@ -1858,6 +2030,8 @@ int main(int argc, char** argv) {
         cmd_flash_decode_parity();
     } else if (strcmp(argv[1], "fp8_lm_head_parity") == 0) {
         cmd_fp8_lm_head_parity();
+    } else if (strcmp(argv[1], "gdn_fused_recurrent_parity") == 0) {
+        cmd_gdn_fused_recurrent_parity();
     } else if (strcmp(argv[1], "speedup_parity") == 0) {
         cmd_speedup_parity_test();
     } else if (strcmp(argv[1], "mt_gen_parity") == 0) {

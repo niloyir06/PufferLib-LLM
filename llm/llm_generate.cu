@@ -1885,8 +1885,16 @@ struct LLMGenerator {
                             pf_z_ptr + (size_t)T_chunks * in_all_dim, w.gdn_norm, T_rem, nv, dv, c.rms_norm_eps, in_all_dim);
                     }
                 } else {
-                    launch_llm_gdn_recurrent(pf_gdn_o, S_layer, pf_gdn_conv_out, pf_ba_ptr, w.gdn_A_log, w.gdn_dt_bias,
-                        d_slot_off, d_chunk_len, B, nk, nv, dk, dv, stream, nullptr, in_all_dim);
+#if !defined(LLM_PRECISION_FLOAT)
+                    if (dk == 128 && dv == 128) {
+                        launch_llm_gdn_recurrent_v2_d128(pf_gdn_o, S_layer, pf_gdn_conv_out, pf_ba_ptr,
+                            w.gdn_A_log, w.gdn_dt_bias, d_slot_off, d_chunk_len, B, nk, nv, stream, nullptr, in_all_dim);
+                    } else
+#endif
+                    {
+                        launch_llm_gdn_recurrent(pf_gdn_o, S_layer, pf_gdn_conv_out, pf_ba_ptr, w.gdn_A_log, w.gdn_dt_bias,
+                            d_slot_off, d_chunk_len, B, nk, nv, dk, dv, stream, nullptr, in_all_dim);
+                    }
                     llm_gdn_rmsnorm_gated_fwd_flat_kernel<<<(N * nv + 7) / 8, 256, 0, stream>>>(
                         pf_gdn_o, pf_gdn_o, pf_z_ptr, w.gdn_norm, N, nv, dv, c.rms_norm_eps, in_all_dim);
                 }
@@ -2068,10 +2076,18 @@ struct LLMGenerator {
 
                 llm_gdn_conv1d_silu_decode_kernel<<<llm_grid((long)B * conv_dim), LLM_BLOCK_SIZE, 0, stream>>>(
                     gdn_conv_out, conv_layer, gdn_in_all, w.w_conv1d, B, conv_dim, finished_d, in_all_dim);
-                launch_llm_gdn_recurrent(gdn_o, S_layer, gdn_conv_out, dec_ba_ptr, w.gdn_A_log, w.gdn_dt_bias,
-                    nullptr, nullptr, B, nk, nv, dk, dv, stream, finished_d, in_all_dim);
-                llm_gdn_rmsnorm_gated_fwd_flat_kernel<<<(B * nv + 7) / 8, 256, 0, stream>>>(
-                    gdn_o, gdn_o, dec_z_ptr, w.gdn_norm, B, nv, dv, c.rms_norm_eps, in_all_dim);
+#if !defined(LLM_PRECISION_FLOAT)
+                if (dk == 128 && dv == 128) {
+                    launch_llm_gdn_recurrent_fused_d128(gdn_o, S_layer, gdn_conv_out, dec_z_ptr, dec_ba_ptr,
+                        w.gdn_A_log, w.gdn_dt_bias, w.gdn_norm, nullptr, nullptr, B, nk, nv, c.rms_norm_eps, stream, finished_d, in_all_dim);
+                } else
+#endif
+                {
+                    launch_llm_gdn_recurrent(gdn_o, S_layer, gdn_conv_out, dec_ba_ptr, w.gdn_A_log, w.gdn_dt_bias,
+                        nullptr, nullptr, B, nk, nv, dk, dv, stream, finished_d, in_all_dim);
+                    llm_gdn_rmsnorm_gated_fwd_flat_kernel<<<(B * nv + 7) / 8, 256, 0, stream>>>(
+                        gdn_o, gdn_o, dec_z_ptr, w.gdn_norm, B, nv, dv, c.rms_norm_eps, in_all_dim);
+                }
 
                 if (async_nf4) {
                     m->nf4_wait(1, stream);
@@ -2260,8 +2276,16 @@ struct LLMGenerator {
                             pf_z_ptr + (size_t)T_chunks * in_all_dim, w.gdn_norm, T_rem, nv, dv, c.rms_norm_eps, in_all_dim);
                     }
                 } else {
-                    launch_llm_gdn_recurrent(pf_gdn_o, S_layer, pf_gdn_conv_out, pf_ba_ptr, w.gdn_A_log, w.gdn_dt_bias,
-                        d_slot_off, d_chunk_len, B, nk, nv, dk, dv, stream, nullptr, in_all_dim);
+#if !defined(LLM_PRECISION_FLOAT)
+                    if (dk == 128 && dv == 128) {
+                        launch_llm_gdn_recurrent_v2_d128(pf_gdn_o, S_layer, pf_gdn_conv_out, pf_ba_ptr,
+                            w.gdn_A_log, w.gdn_dt_bias, d_slot_off, d_chunk_len, B, nk, nv, stream, nullptr, in_all_dim);
+                    } else
+#endif
+                    {
+                        launch_llm_gdn_recurrent(pf_gdn_o, S_layer, pf_gdn_conv_out, pf_ba_ptr, w.gdn_A_log, w.gdn_dt_bias,
+                            d_slot_off, d_chunk_len, B, nk, nv, dk, dv, stream, nullptr, in_all_dim);
+                    }
                     llm_gdn_rmsnorm_gated_fwd_flat_kernel<<<(N_tot * nv + 7) / 8, 256, 0, stream>>>(
                         pf_gdn_o, pf_gdn_o, pf_z_ptr, w.gdn_norm, N_tot, nv, dv, c.rms_norm_eps, in_all_dim);
                 }

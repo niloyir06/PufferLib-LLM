@@ -558,7 +558,9 @@ struct LLMGDNChunkScratch {
         alloc.reg(&W, BT * dk);
         alloc.reg(&v_new, BT * dv);
         alloc.reg(&O, BT * dv);
+#if defined(LLM_PRECISION_FLOAT)
         alloc.reg(&S_cur, BNV * dk * dv);
+#endif
         if (for_training) {
             alloc.reg(&S_ckpt, BNV * NC * dk * dv);
             alloc.reg(&dS_ckpt, BNV * NC * dk * dv);
@@ -1936,6 +1938,223 @@ static inline void launch_llm_gdn_recurrent(
     llm_gdn_recurrent_kernel<BV><<<grid, 128, 0, stream>>>(
         o_out, S_state, conv_out, ba, A_log, dt_bias, slot_off, slot_len, B, nk, nv, dk, dv, finished, ba_stride);
 }
+
+#if !defined(LLM_PRECISION_FLOAT)
+// Milestone 5: Zero-Shuffle Multi-Column Pure-FMA Gated DeltaNet Recurrent + Fused Gated-RMSNorm (dk=128, dv=128).
+// - Keeps 100%-coalesced HBM S load/store (lane owns v cols, warp owns 32 k rows) and ZERO warp shuffles in FMA loops!
+// - V_PER_LANE=4 (BV=128): 1 block owns all 128 v-cols -> 4x less Q/K/norm/expf redundancy, 4x FMA ILP,
+//   3 __syncthreads()/token (down from 5 + separate RMSNorm launch), and warp-0 fuses Gated-RMSNorm with 0 extra barriers!
+// - V_PER_LANE=2 (BV=64): 2 blocks/head -> lower register pressure, 2x less Q/K redundancy, 3 __syncthreads()/token.
+template <int V_PER_LANE, bool FUSE_NORM>
+__global__ void __launch_bounds__(128) llm_gdn_recurrent_v2_d128_kernel(
+        __nv_bfloat16* __restrict__ o_out,            // (N_tot, nv * 128)
+        llm_gdn_state_t* __restrict__ S_state,        // (B, nv, 128, 128) FP16
+        const __nv_bfloat16* __restrict__ conv_out,   // (N_tot, conv_dim)
+        const __nv_bfloat16* __restrict__ z_in,       // (N_tot, in_all_stride) used when FUSE_NORM==true
+        const __nv_bfloat16* __restrict__ ba,         // (N_tot, in_all_stride)
+        const float* __restrict__ A_log,              // (nv,)
+        const float* __restrict__ dt_bias,            // (nv,)
+        const __nv_bfloat16* __restrict__ gdn_norm_w, // (128,) used when FUSE_NORM==true
+        const int* __restrict__ slot_off,             // nullptr -> T=1 decode
+        const int* __restrict__ slot_len,             // nullptr -> len=1
+        int B, int nk, int nv, float rms_eps,
+        const unsigned char* __restrict__ finished = nullptr,
+        int in_all_stride = 0) {
+    constexpr int BV = V_PER_LANE * 32;
+    int bvh = blockIdx.x;
+    int v_blk = blockIdx.y;
+    int v0 = v_blk * BV;
+    if (bvh >= B * nv || v0 >= 128) return;
+
+    int b = bvh / nv;
+    if (finished && finished[b]) return;
+    int off = slot_off ? slot_off[b] : b;
+    int len = slot_len ? slot_len[b] : 1;
+    if (len <= 0) return;
+
+    int vh = bvh % nv;
+    int kh = vh / (nv / nk);
+    int tid = threadIdx.x; // 0..127
+    int warp = tid >> 5;   // 0..3 -> owns k rows [warp*32 .. warp*32 + 31]
+    int lane = tid & 31;   // 0..31 -> owns v cols {v0 + c*32 + lane} for c=0..V_PER_LANE-1
+
+    int key_dim = nk * 128;
+    int val_dim = nv * 128;
+    int conv_dim = 2 * key_dim + val_dim;
+    int bas = (in_all_stride > 0) ? in_all_stride : (2 * nv);
+    int zs  = (in_all_stride > 0) ? in_all_stride : val_dim;
+    float A_val = expf(A_log[vh]);
+    float dtb = dt_bias[vh];
+    constexpr float q_scale = 0.08838834764831845f; // 1 / sqrt(128)
+
+    llm_gdn_state_t* S_base = S_state + (long)bvh * 128 * 128;
+    int k_base = warp * 32;
+
+    float s_reg[V_PER_LANE][32];
+    #pragma unroll
+    for (int r = 0; r < 32; r++) {
+        const llm_gdn_state_t* srow = S_base + (long)(k_base + r) * 128 + v0;
+        #pragma unroll
+        for (int c = 0; c < V_PER_LANE; c++) {
+            s_reg[c][r] = __half2float(srow[c * 32 + lane]);
+        }
+    }
+
+    // Double-buffered s_q/s_k + separate s_red_kv/s_red_o -> 100% race-free with only 3 barriers/token!
+    __shared__ float s_q[2][128];
+    __shared__ float s_k[2][128];
+    __shared__ float s_red_kv[4][BV];
+    __shared__ float s_red_o[4][BV];
+    __shared__ float s_norm_q[2][4];
+    __shared__ float s_norm_k[2][4];
+    __shared__ float s_beta[2];
+    __shared__ float s_decay[2];
+    __shared__ float s_w[FUSE_NORM ? 128 : 1];
+    if constexpr (FUSE_NORM) {
+        s_w[tid] = __bfloat162float(gdn_norm_w[tid]);
+    }
+
+    for (int step = 0; step < len; step++) {
+        int buf = step & 1;
+        long row_idx = (long)off + step;
+        const __nv_bfloat16* crow = conv_out + row_idx * conv_dim;
+
+        float qv = __bfloat162float(crow[(long)kh * 128 + tid]);
+        float kv = __bfloat162float(crow[key_dim + (long)kh * 128 + tid]);
+        s_q[buf][tid] = qv;
+        s_k[buf][tid] = kv;
+
+        float sq = llm_warp_sum(qv * qv);
+        float sk = llm_warp_sum(kv * kv);
+        if (lane == 0) { s_norm_q[buf][warp] = sq; s_norm_k[buf][warp] = sk; }
+        if (tid == 0) {
+            float b_val = __bfloat162float(ba[row_idx * bas + vh]);
+            float a_val = __bfloat162float(ba[row_idx * bas + nv + vh]);
+            s_beta[buf]  = llm_sigmoid_f32(b_val);
+            s_decay[buf] = expf(-A_val * llm_softplus_f32(a_val + dtb));
+        }
+        __syncthreads(); // Sync #1
+
+        float inv_q = rsqrtf((s_norm_q[buf][0] + s_norm_q[buf][1]) + (s_norm_q[buf][2] + s_norm_q[buf][3]) + 1e-6f) * q_scale;
+        float inv_k = rsqrtf((s_norm_k[buf][0] + s_norm_k[buf][1]) + (s_norm_k[buf][2] + s_norm_k[buf][3]) + 1e-6f);
+        float decay_t = s_decay[buf];
+        float beta_t  = s_beta[buf];
+
+        // 1. Decay S and compute kv_part across all V_PER_LANE cols simultaneously (pure FMA, 0 shuffles!)
+        float kv_part[V_PER_LANE];
+        #pragma unroll
+        for (int c = 0; c < V_PER_LANE; c++) kv_part[c] = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 32; r++) {
+            float kr = s_k[buf][k_base + r] * inv_k;
+            #pragma unroll
+            for (int c = 0; c < V_PER_LANE; c++) {
+                float sv = s_reg[c][r] * decay_t;
+                s_reg[c][r] = sv;
+                kv_part[c] = fmaf(sv, kr, kv_part[c]);
+            }
+        }
+        #pragma unroll
+        for (int c = 0; c < V_PER_LANE; c++) s_red_kv[warp][c * 32 + lane] = kv_part[c];
+        __syncthreads(); // Sync #2
+
+        float delta[V_PER_LANE];
+        const __nv_bfloat16* vrow = crow + 2 * key_dim + (long)vh * 128 + v0;
+        #pragma unroll
+        for (int c = 0; c < V_PER_LANE; c++) {
+            int vc = c * 32 + lane;
+            float kv_mem = (s_red_kv[0][vc] + s_red_kv[1][vc]) + (s_red_kv[2][vc] + s_red_kv[3][vc]);
+            float v_val = __bfloat162float(vrow[vc]);
+            delta[c] = (v_val - kv_mem) * beta_t;
+        }
+
+        // 2. Rank-1 update S += k * delta and compute o_part across all V_PER_LANE cols (pure FMA, 0 shuffles!)
+        float o_part[V_PER_LANE];
+        #pragma unroll
+        for (int c = 0; c < V_PER_LANE; c++) o_part[c] = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 32; r++) {
+            float kr = s_k[buf][k_base + r] * inv_k;
+            float qr = s_q[buf][k_base + r] * inv_q;
+            #pragma unroll
+            for (int c = 0; c < V_PER_LANE; c++) {
+                float sv = fmaf(kr, delta[c], s_reg[c][r]);
+                s_reg[c][r] = sv;
+                o_part[c] = fmaf(sv, qr, o_part[c]);
+            }
+        }
+        #pragma unroll
+        for (int c = 0; c < V_PER_LANE; c++) s_red_o[warp][c * 32 + lane] = o_part[c];
+        __syncthreads(); // Sync #3
+
+        if (warp == 0) {
+            if constexpr (FUSE_NORM && V_PER_LANE == 4) {
+                float ov[4];
+                float ss = 0.0f;
+                #pragma unroll
+                for (int c = 0; c < 4; c++) {
+                    int vc = c * 32 + lane;
+                    float o_raw = (s_red_o[0][vc] + s_red_o[1][vc]) + (s_red_o[2][vc] + s_red_o[3][vc]);
+                    ov[c] = __bfloat162float(__float2bfloat16(o_raw));
+                    ss = fmaf(ov[c], ov[c], ss);
+                }
+                float inv_rms = rsqrtf(llm_warp_sum(ss) * (1.0f / 128.0f) + rms_eps);
+                const __nv_bfloat16* zrow = z_in + row_idx * zs + (long)vh * 128;
+                __nv_bfloat16* yrow = o_out + row_idx * val_dim + (long)vh * 128;
+                #pragma unroll
+                for (int c = 0; c < 4; c++) {
+                    int vc = c * 32 + lane;
+                    float xn = __bfloat162float(__float2bfloat16(ov[c] * inv_rms));
+                    float zv = __bfloat162float(zrow[vc]);
+                    float sz = zv * llm_sigmoid_f32(zv);
+                    yrow[vc] = __float2bfloat16(s_w[vc] * xn * sz);
+                }
+            } else {
+                __nv_bfloat16* yrow = o_out + row_idx * val_dim + (long)vh * 128 + v0;
+                #pragma unroll
+                for (int c = 0; c < V_PER_LANE; c++) {
+                    int vc = c * 32 + lane;
+                    float o_val = (s_red_o[0][vc] + s_red_o[1][vc]) + (s_red_o[2][vc] + s_red_o[3][vc]);
+                    yrow[vc] = __float2bfloat16(o_val);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 32; r++) {
+        llm_gdn_state_t* srow = S_base + (long)(k_base + r) * 128 + v0;
+        #pragma unroll
+        for (int c = 0; c < V_PER_LANE; c++) {
+            srow[c * 32 + lane] = __float2half(s_reg[c][r]);
+        }
+    }
+}
+
+static inline void launch_llm_gdn_recurrent_v2_d128(
+        __nv_bfloat16* o_out, llm_gdn_state_t* S_state,
+        const __nv_bfloat16* conv_out, const __nv_bfloat16* ba,
+        const float* A_log, const float* dt_bias,
+        const int* slot_off, const int* slot_len,
+        int B, int nk, int nv, cudaStream_t stream,
+        const unsigned char* finished = nullptr, int in_all_stride = 0) {
+    llm_gdn_recurrent_v2_d128_kernel<2, false><<<dim3(B * nv, 2), 128, 0, stream>>>(
+        o_out, S_state, conv_out, nullptr, ba, A_log, dt_bias, nullptr,
+        slot_off, slot_len, B, nk, nv, 1e-6f, finished, in_all_stride);
+}
+
+static inline void launch_llm_gdn_recurrent_fused_d128(
+        __nv_bfloat16* o_out, llm_gdn_state_t* S_state,
+        const __nv_bfloat16* conv_out, const __nv_bfloat16* z_in, const __nv_bfloat16* ba,
+        const float* A_log, const float* dt_bias, const __nv_bfloat16* gdn_norm_w,
+        const int* slot_off, const int* slot_len,
+        int B, int nk, int nv, float rms_eps, cudaStream_t stream,
+        const unsigned char* finished = nullptr, int in_all_stride = 0) {
+    llm_gdn_recurrent_v2_d128_kernel<4, true><<<dim3(B * nv, 1), 128, 0, stream>>>(
+        o_out, S_state, conv_out, z_in, ba, A_log, dt_bias, gdn_norm_w,
+        slot_off, slot_len, B, nk, nv, rms_eps, finished, in_all_stride);
+}
+#endif
 
 // ----------------------------------------------------------------------------
 // 5. Qwen3_5RMSNormGated (standard w, NOT 1+w!): y = w * rmsnorm(o) * silu(z)
