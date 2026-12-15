@@ -1301,6 +1301,7 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_bwd_dkv_kernel(
     int kv_dmax = (doc_b != nullptr) ? s_kv_dmax : 0;
 
     int g_end = (kv_dmax < 0) ? 0 : group;
+    int ov_step = 0;
     for (int g = 0; g < g_end; g++) {
         int h = kvh * group + g;
         int bh = b * nh + h;
@@ -1312,15 +1313,16 @@ __global__ void __launch_bounds__(WARPS * 32) llm_flash_attn_bwd_dkv_kernel(
         for (int i = kg * WARPS; i < n_tiles; i++) {
             int q_start = i * 16;
             if (doc_b != nullptr) {
+                int ov_idx = (ov_step++) & 1;
                 if (warp == 0) {
                     int qi = q_start + lane;
                     int dq = (lane < 16 && qi < T) ? doc_b[qi] : -1;
                     if (lane < 16) s_doc[lane] = dq;
                     unsigned mask = __ballot_sync(0xffffffff, lane < 16 && dq >= kv_dmin && dq <= kv_dmax);
-                    if (lane == 0) s_overlap[i & 1] = (mask != 0) ? 1 : 0;
+                    if (lane == 0) s_overlap[ov_idx] = (mask != 0) ? 1 : 0;
                 }
                 __syncthreads();
-                if (!s_overlap[i & 1]) continue;
+                if (!s_overlap[ov_idx]) continue;
             } else if (tid < 16) {
                 s_doc[tid] = (q_start + tid < T) ? 0 : -1;
             }
@@ -1788,6 +1790,7 @@ __global__ void __launch_bounds__(64) llm_flash_attn_bwd_dkv_d256_kernel(
 
     int col_base = warp * 128;
     int g_end = (kv_dmax < 0) ? 0 : group;
+    int ov_step = 0;
     for (int g = 0; g < g_end; g++) {
         int h = kvh * group + g;
         int bh = b * nh + h;
@@ -1799,15 +1802,16 @@ __global__ void __launch_bounds__(64) llm_flash_attn_bwd_dkv_d256_kernel(
         for (int i = kv_tile; i < n_tiles; i++) {
             int q_start = i * 16;
             if (doc_b != nullptr) {
+                int ov_idx = (ov_step++) & 1;
                 if (warp == 0) {
                     int qi = q_start + lane;
                     int dq = (lane < 16 && qi < T) ? doc_b[qi] : -1;
                     if (lane < 16) s_doc[lane] = dq;
                     unsigned mask = __ballot_sync(0xffffffff, lane < 16 && dq >= kv_dmin && dq <= kv_dmax);
-                    if (lane == 0) s_overlap[i & 1] = (mask != 0) ? 1 : 0;
+                    if (lane == 0) s_overlap[ov_idx] = (mask != 0) ? 1 : 0;
                 }
                 __syncthreads();
-                if (!s_overlap[i & 1]) continue;
+                if (!s_overlap[ov_idx]) continue;
             } else if (tid < 16) {
                 s_doc[tid] = (q_start + tid < T) ? 0 : -1;
             }
