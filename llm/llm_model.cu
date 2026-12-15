@@ -1319,6 +1319,14 @@ struct LLMModel {
         be->gemm_ex(false, true, M, Out, r, hbuf, r, B, r, Y + col_off, ld_Y, stream, sc, 1.0f);
     }
 
+    void lora_dw_f32(int Out, int In, int M, const llm_t* A, int lda, const llm_t* B, int ldb,
+            float* C, int ldc, cudaStream_t stream, float alpha, float beta) {
+#if !defined(LLM_PRECISION_FLOAT)
+        if (llm_try_lora_dw_f32(be, Out, In, M, A, lda, B, ldb, C, ldc, stream, alpha, beta)) return;
+#endif
+        be->gemm_ex_dw_f32out(true, false, Out, In, M, A, lda, B, ldb, C, ldc, stream, alpha, beta);
+    }
+
     void lora_single_bwd(const llm_t* dY, const llm_t* X, const llm_t* H_cache,
             const llm_t* A, const llm_t* B, float* dA, float* dB, llm_t* dX, llm_t* dtmp,
             int M, int Out, int In, int ld_dY, int col_off, bool need_dx, cudaStream_t stream) {
@@ -1332,10 +1340,10 @@ struct LLMModel {
         }
         // FP32 dB runs concurrently on dw_stream while main stream computes dH & dX!
         be->dw_fork(stream);
-        be->gemm_ex_dw_f32out(true, false, Out, r, M, dY + col_off, ld_dY, hbuf, r, dB, r, stream, sc, 1.0f);
+        lora_dw_f32(Out, r, M, dY + col_off, ld_dY, hbuf, r, dB, r, stream, sc, 1.0f);
         be->gemm_ex(false, false, M, r, Out, dY + col_off, ld_dY, B, r, dtmp, r, stream, sc, 0.0f);
         be->dw_fork(stream);
-        be->gemm_ex_dw_f32out(true, false, r, In, M, dtmp, r, X, In, dA, In, stream, 1.0f, 1.0f);
+        lora_dw_f32(r, In, M, dtmp, r, X, In, dA, In, stream, 1.0f, 1.0f);
         if (need_dx) {
             be->gemm_ex(false, false, M, In, r, dtmp, r, A, In, dX, In, stream, 1.0f, 1.0f);
         }
@@ -1375,16 +1383,16 @@ struct LLMModel {
             }
             // FP32 dBq, dBk, dBv run concurrently on dw_stream!
             be->dw_fork(stream);
-            be->gemm_ex_dw_f32out(true, false, q_dim,  r, M, dY_qkv + 0,              qkv_dim, hbuf + 0,     3 * r, dlo.Bq, r, stream, sc, 1.0f);
-            be->gemm_ex_dw_f32out(true, false, kv_dim, r, M, dY_qkv + q_dim,          qkv_dim, hbuf + r,     3 * r, dlo.Bk, r, stream, sc, 1.0f);
-            be->gemm_ex_dw_f32out(true, false, kv_dim, r, M, dY_qkv + q_dim + kv_dim, qkv_dim, hbuf + 2 * r, 3 * r, dlo.Bv, r, stream, sc, 1.0f);
+            lora_dw_f32(q_dim,  r, M, dY_qkv + 0,              qkv_dim, hbuf + 0,     3 * r, dlo.Bq, r, stream, sc, 1.0f);
+            lora_dw_f32(kv_dim, r, M, dY_qkv + q_dim,          qkv_dim, hbuf + r,     3 * r, dlo.Bk, r, stream, sc, 1.0f);
+            lora_dw_f32(kv_dim, r, M, dY_qkv + q_dim + kv_dim, qkv_dim, hbuf + 2 * r, 3 * r, dlo.Bv, r, stream, sc, 1.0f);
             // dH_qkv (M, 3*r) packed directly into dedicated dtmp slice
             be->gemm_ex(false, false, M, r, q_dim,  dY_qkv + 0,              qkv_dim, lo.Bq, r, dtmp + 0,     3 * r, stream, sc, 0.0f);
             be->gemm_ex(false, false, M, r, kv_dim, dY_qkv + q_dim,          qkv_dim, lo.Bk, r, dtmp + r,     3 * r, stream, sc, 0.0f);
             be->gemm_ex(false, false, M, r, kv_dim, dY_qkv + q_dim + kv_dim, qkv_dim, lo.Bv, r, dtmp + 2 * r, 3 * r, stream, sc, 0.0f);
             // Fused FP32 dAqkv on dw_stream concurrent with fused dX on main stream!
             be->dw_fork(stream);
-            be->gemm_ex_dw_f32out(true, false, 3 * r, H, M, dtmp, 3 * r, X, H, dlo.Aqkv, H, stream, 1.0f, 1.0f);
+            lora_dw_f32(3 * r, H, M, dtmp, 3 * r, X, H, dlo.Aqkv, H, stream, 1.0f, 1.0f);
             if (need_dx) {
                 be->gemm_ex(false, false, M, H, 3 * r, dtmp, 3 * r, lo.Aqkv, H, dX, H, stream, 1.0f, 1.0f);
             }
@@ -1424,12 +1432,12 @@ struct LLMModel {
                 hbuf = lora_tmp;
             }
             be->dw_fork(stream);
-            be->gemm_ex_dw_f32out(true, false, F, r, M, dY_gu + 0, 2 * F, hbuf + 0, 2 * r, dlo.Bg, r, stream, sc, 1.0f);
-            be->gemm_ex_dw_f32out(true, false, F, r, M, dY_gu + F, 2 * F, hbuf + r, 2 * r, dlo.Bu, r, stream, sc, 1.0f);
+            lora_dw_f32(F, r, M, dY_gu + 0, 2 * F, hbuf + 0, 2 * r, dlo.Bg, r, stream, sc, 1.0f);
+            lora_dw_f32(F, r, M, dY_gu + F, 2 * F, hbuf + r, 2 * r, dlo.Bu, r, stream, sc, 1.0f);
             be->gemm_ex(false, false, M, r, F, dY_gu + 0, 2 * F, lo.Bg, r, dtmp + 0, 2 * r, stream, sc, 0.0f);
             be->gemm_ex(false, false, M, r, F, dY_gu + F, 2 * F, lo.Bu, r, dtmp + r, 2 * r, stream, sc, 0.0f);
             be->dw_fork(stream);
-            be->gemm_ex_dw_f32out(true, false, 2 * r, H, M, dtmp, 2 * r, X, H, dlo.Agu, H, stream, 1.0f, 1.0f);
+            lora_dw_f32(2 * r, H, M, dtmp, 2 * r, X, H, dlo.Agu, H, stream, 1.0f, 1.0f);
             be->gemm_ex(false, false, M, H, 2 * r, dtmp, 2 * r, lo.Agu, H, dX, H, stream, 1.0f, 1.0f);
         } else {
             lora_single_bwd(dY_gu, X, nullptr, lo.Ag, lo.Bg, dlo.Ag, dlo.Bg, dX, dtmp,         M, F, H, 2 * F, 0, true, stream);
@@ -1466,12 +1474,12 @@ struct LLMModel {
                 hbuf = lora_tmp;
             }
             be->dw_fork(stream);
-            be->gemm_ex_dw_f32out(true, false, conv_dim, r, M, dY_all + 0,        in_all_dim, hbuf + 0, 2 * r, dlo.B_in_qkv, r, stream, sc, 1.0f);
-            be->gemm_ex_dw_f32out(true, false, val_dim,  r, M, dY_all + conv_dim, in_all_dim, hbuf + r, 2 * r, dlo.B_in_z,   r, stream, sc, 1.0f);
+            lora_dw_f32(conv_dim, r, M, dY_all + 0,        in_all_dim, hbuf + 0, 2 * r, dlo.B_in_qkv, r, stream, sc, 1.0f);
+            lora_dw_f32(val_dim,  r, M, dY_all + conv_dim, in_all_dim, hbuf + r, 2 * r, dlo.B_in_z,   r, stream, sc, 1.0f);
             be->gemm_ex(false, false, M, r, conv_dim, dY_all + 0,        in_all_dim, lo.B_in_qkv, r, dtmp + 0, 2 * r, stream, sc, 0.0f);
             be->gemm_ex(false, false, M, r, val_dim,  dY_all + conv_dim, in_all_dim, lo.B_in_z,   r, dtmp + r, 2 * r, stream, sc, 0.0f);
             be->dw_fork(stream);
-            be->gemm_ex_dw_f32out(true, false, 2 * r, H, M, dtmp, 2 * r, X, H, dlo.A_in_qkvz, H, stream, 1.0f, 1.0f);
+            lora_dw_f32(2 * r, H, M, dtmp, 2 * r, X, H, dlo.A_in_qkvz, H, stream, 1.0f, 1.0f);
             if (need_dx) {
                 be->gemm_ex(false, false, M, H, 2 * r, dtmp, 2 * r, lo.A_in_qkvz, H, dX, H, stream, 1.0f, 1.0f);
             }

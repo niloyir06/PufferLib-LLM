@@ -767,6 +767,36 @@ __global__ void llm_gdn_chunk_prep_kernel(
         float eg_prev = s_eg_prev[i];
         float eg_end  = s_eg_end[i];
         long qk_off = sc_idx * dk;
+#if !defined(LLM_PRECISION_FLOAT)
+        if ((dk & 7) == 0) {
+            int dk8 = dk >> 3;
+            for (int d8 = lane; d8 < dk8; d8 += 32) {
+                uint4 rk = __ldg(((const uint4*)(K + qk_off)) + d8);
+                uint4 rq = __ldg(((const uint4*)(Q + qk_off)) + d8);
+                const __nv_bfloat162* pk = (const __nv_bfloat162*)&rk;
+                const __nv_bfloat162* pq = (const __nv_bfloat162*)&rq;
+                uint4 okb, okbg, oqg, okg;
+                __nv_bfloat162* pkb  = (__nv_bfloat162*)&okb;
+                __nv_bfloat162* pkbg = (__nv_bfloat162*)&okbg;
+                __nv_bfloat162* pqg  = (__nv_bfloat162*)&oqg;
+                __nv_bfloat162* pkg  = (__nv_bfloat162*)&okg;
+                #pragma unroll
+                for (int u = 0; u < 4; u++) {
+                    float2 fk = __bfloat1622float2(pk[u]);
+                    float2 fq = __bfloat1622float2(pq[u]);
+                    float kb0 = fk.x * bi, kb1 = fk.y * bi;
+                    pkb[u]  = __floats2bfloat162_rn(kb0, kb1);
+                    pkbg[u] = __floats2bfloat162_rn(kb0 * eg_prev, kb1 * eg_prev);
+                    pqg[u]  = __floats2bfloat162_rn(fq.x * eg_prev, fq.y * eg_prev);
+                    pkg[u]  = __floats2bfloat162_rn(fk.x * eg_end, fk.y * eg_end);
+                }
+                ((uint4*)(k_beta_out + qk_off))[d8]   = okb;
+                ((uint4*)(k_beta_g_out + qk_off))[d8] = okbg;
+                ((uint4*)(q_g_out + qk_off))[d8]      = oqg;
+                ((uint4*)(k_g_out + qk_off))[d8]      = okg;
+            }
+        } else
+#endif
         for (int d = lane; d < dk; d += 32) {
             float kv = llm_to_f32(K[qk_off + d]);
             float qv = llm_to_f32(Q[qk_off + d]);
@@ -777,6 +807,21 @@ __global__ void llm_gdn_chunk_prep_kernel(
             k_g_out[qk_off + d]      = llm_from_f32(kv * eg_end);
         }
         long v_off = sc_idx * dv;
+#if !defined(LLM_PRECISION_FLOAT)
+        if ((dv & 7) == 0) {
+            int dv8 = dv >> 3;
+            for (int d8 = lane; d8 < dv8; d8 += 32) {
+                uint4 rv = __ldg(((const uint4*)(V + v_off)) + d8);
+                __nv_bfloat162* pv = (__nv_bfloat162*)&rv;
+                #pragma unroll
+                for (int u = 0; u < 4; u++) {
+                    float2 fv = __bfloat1622float2(pv[u]);
+                    pv[u] = __floats2bfloat162_rn(fv.x * bi, fv.y * bi);
+                }
+                ((uint4*)(v_beta_out + v_off))[d8] = rv;
+            }
+        } else
+#endif
         for (int d = lane; d < dv; d += 32) {
             v_beta_out[v_off + d] = llm_from_f32(llm_to_f32(V[v_off + d]) * bi);
         }
@@ -883,9 +928,9 @@ __global__ void __launch_bounds__(128) llm_gdn_chunk_scan_fwd_tc_kernel(
     int r8 = r0 + 8;       // 8..15
     int c0 = (lane & 3) << 1; // 0, 2, 4, 6
 
-    __shared__ __nv_bfloat16 s_S[128 * S_LD];     // 10.0 KB
-    __shared__ __nv_bfloat16 s_mat[64 * MAT_LD];  // 17.0 KB
-    __shared__ __nv_bfloat16 s_vnew[64 * S_LD];   // 5.0 KB
+    alignas(16) __shared__ __nv_bfloat16 s_S[128 * S_LD];     // 10.0 KB
+    alignas(16) __shared__ __nv_bfloat16 s_mat[64 * MAT_LD];  // 17.0 KB
+    alignas(16) __shared__ __nv_bfloat16 s_vnew[64 * S_LD];   // 5.0 KB
 
     // S_reg[kt][vt][0..3]: warp w owns rows k_base + kt*16 + {r0, r8} of S[dk, v0..v0+31]
     float S_reg[2][4][4];
@@ -914,8 +959,11 @@ __global__ void __launch_bounds__(128) llm_gdn_chunk_scan_fwd_tc_kernel(
     }
 
     int nk_tiles = dk >> 4; // dk / 16 (4 for dk=64, 8 for dk=128)
-    int q_row0 = warp * 16 + r0;
-    int q_row8 = warp * 16 + r8;
+    int q_warp = warp * 16;
+    int q_row0 = q_warp + r0;
+    int q_row8 = q_warp + r8;
+    int lr = lane & 15;
+    int lc = (lane >> 4) << 3;
     int dkd = dk * dv;
 
     for (int c = 0; c < NC; c++) {
@@ -945,14 +993,15 @@ __global__ void __launch_bounds__(128) llm_gdn_chunk_scan_fwd_tc_kernel(
         long off_k = ((long)bvh * T_pad + (long)c * C) * dk;
         long off_v = ((long)bvh * T_pad + (long)c * C) * dv + v0;
 
-        // 2. Load W[c] (64 x dk) into s_mat & compute v_new = U[c] - W[c] @ s_S
+        // 2. Load W[c] (64 x dk) into s_mat (128-bit uint4!) & compute v_new = U[c] - W[c] @ s_S
         {
             const __nv_bfloat16* Wc = W_in + off_k;
-            int tot_w2 = (C * dk) >> 1;
-            for (int idx = tid; idx < tot_w2; idx += 128) {
-                int r = (idx << 1) / dk;
-                int col = (idx << 1) % dk;
-                *(unsigned*)(s_mat + r * MAT_LD + col) = *(const unsigned*)(Wc + (long)r * dk + col);
+            int dk8 = dk >> 3;
+            int tot_w8 = C * dk8;
+            for (int idx = tid; idx < tot_w8; idx += 128) {
+                int r = idx / dk8;
+                int col = (idx - r * dk8) << 3;
+                *(uint4*)(s_mat + r * MAT_LD + col) = __ldg((const uint4*)(Wc + (long)r * dk + col));
             }
         }
         __syncthreads();
@@ -963,16 +1012,14 @@ __global__ void __launch_bounds__(128) llm_gdn_chunk_scan_fwd_tc_kernel(
 
         for (int kt = 0; kt < nk_tiles; kt++) {
             int kc = kt * 16;
-            unsigned a0 = *(const unsigned*)(s_mat + q_row0 * MAT_LD + kc + c0);
-            unsigned a1 = *(const unsigned*)(s_mat + q_row8 * MAT_LD + kc + c0);
-            unsigned a2 = *(const unsigned*)(s_mat + q_row0 * MAT_LD + kc + c0 + 8);
-            unsigned a3 = *(const unsigned*)(s_mat + q_row8 * MAT_LD + kc + c0 + 8);
+            unsigned a0, a1, a2, a3;
+            llm_fa_ldm_x4(a0, a1, a2, a3, &s_mat[(q_warp + lr) * MAT_LD + kc + lc]);
             #pragma unroll
-            for (int vt = 0; vt < 4; vt++) {
-                int ncol = vt * 8 + r0;
-                unsigned b0 = llm_fa_pack_b2(s_S[(kc + c0) * S_LD + ncol], s_S[(kc + c0 + 1) * S_LD + ncol]);
-                unsigned b1 = llm_fa_pack_b2(s_S[(kc + c0 + 8) * S_LD + ncol], s_S[(kc + c0 + 9) * S_LD + ncol]);
-                llm_fa_mma16x8(acc[vt][0], acc[vt][1], acc[vt][2], acc[vt][3], a0, a1, a2, a3, b0, b1);
+            for (int vt = 0; vt < 4; vt += 2) {
+                unsigned b0_0, b1_0, b0_1, b1_1;
+                llm_fa_ldm_x4_trans(b0_0, b1_0, b0_1, b1_1, &s_S[(kc + lr) * S_LD + vt * 8 + lc]);
+                llm_fa_mma16x8(acc[vt][0], acc[vt][1], acc[vt][2], acc[vt][3], a0, a1, a2, a3, b0_0, b1_0);
+                llm_fa_mma16x8(acc[vt + 1][0], acc[vt + 1][1], acc[vt + 1][2], acc[vt + 1][3], a0, a1, a2, a3, b0_1, b1_1);
             }
         }
 
@@ -997,14 +1044,15 @@ __global__ void __launch_bounds__(128) llm_gdn_chunk_scan_fwd_tc_kernel(
         }
         __syncthreads();
 
-        // 3. Load q_g[c] (64 x dk) -> s_mat & compute O_inter = q_g[c] @ s_S
+        // 3. Load q_g[c] (64 x dk) -> s_mat (128-bit uint4!) & compute O_inter = q_g[c] @ s_S
         {
             const __nv_bfloat16* Qc = q_g_in + off_k;
-            int tot_w2 = (C * dk) >> 1;
-            for (int idx = tid; idx < tot_w2; idx += 128) {
-                int r = (idx << 1) / dk;
-                int col = (idx << 1) % dk;
-                *(unsigned*)(s_mat + r * MAT_LD + col) = *(const unsigned*)(Qc + (long)r * dk + col);
+            int dk8 = dk >> 3;
+            int tot_w8 = C * dk8;
+            for (int idx = tid; idx < tot_w8; idx += 128) {
+                int r = idx / dk8;
+                int col = (idx - r * dk8) << 3;
+                *(uint4*)(s_mat + r * MAT_LD + col) = __ldg((const uint4*)(Qc + (long)r * dk + col));
             }
         }
         __syncthreads();
@@ -1013,44 +1061,41 @@ __global__ void __launch_bounds__(128) llm_gdn_chunk_scan_fwd_tc_kernel(
         for (int vt = 0; vt < 4; vt++) acc[vt][0] = acc[vt][1] = acc[vt][2] = acc[vt][3] = 0.0f;
         for (int kt = 0; kt < nk_tiles; kt++) {
             int kc = kt * 16;
-            unsigned a0 = *(const unsigned*)(s_mat + q_row0 * MAT_LD + kc + c0);
-            unsigned a1 = *(const unsigned*)(s_mat + q_row8 * MAT_LD + kc + c0);
-            unsigned a2 = *(const unsigned*)(s_mat + q_row0 * MAT_LD + kc + c0 + 8);
-            unsigned a3 = *(const unsigned*)(s_mat + q_row8 * MAT_LD + kc + c0 + 8);
+            unsigned a0, a1, a2, a3;
+            llm_fa_ldm_x4(a0, a1, a2, a3, &s_mat[(q_warp + lr) * MAT_LD + kc + lc]);
             #pragma unroll
-            for (int vt = 0; vt < 4; vt++) {
-                int ncol = vt * 8 + r0;
-                unsigned b0 = llm_fa_pack_b2(s_S[(kc + c0) * S_LD + ncol], s_S[(kc + c0 + 1) * S_LD + ncol]);
-                unsigned b1 = llm_fa_pack_b2(s_S[(kc + c0 + 8) * S_LD + ncol], s_S[(kc + c0 + 9) * S_LD + ncol]);
-                llm_fa_mma16x8(acc[vt][0], acc[vt][1], acc[vt][2], acc[vt][3], a0, a1, a2, a3, b0, b1);
+            for (int vt = 0; vt < 4; vt += 2) {
+                unsigned b0_0, b1_0, b0_1, b1_1;
+                llm_fa_ldm_x4_trans(b0_0, b1_0, b0_1, b1_1, &s_S[(kc + lr) * S_LD + vt * 8 + lc]);
+                llm_fa_mma16x8(acc[vt][0], acc[vt][1], acc[vt][2], acc[vt][3], a0, a1, a2, a3, b0_0, b1_0);
+                llm_fa_mma16x8(acc[vt + 1][0], acc[vt + 1][1], acc[vt + 1][2], acc[vt + 1][3], a0, a1, a2, a3, b0_1, b1_1);
             }
         }
         __syncthreads();
 
-        // 4. Load A_qk[c] (64 x 64) -> s_mat & accumulate O += A_qk[c] @ s_vnew -> write O_out[c]!
+        // 4. Load A_qk[c] (64 x 64) -> s_mat (128-bit uint4!) & accumulate O += A_qk[c] @ s_vnew -> write O_out[c]!
         {
             const __nv_bfloat16* Ac = A_qk_in + ((long)bvh * NC + c) * (C * C);
-            int tot_a2 = (C * C) >> 1;
-            for (int idx = tid; idx < tot_a2; idx += 128) {
-                int r = (idx << 1) / C;
-                int col = (idx << 1) % C;
-                *(unsigned*)(s_mat + r * MAT_LD + col) = *(const unsigned*)(Ac + r * C + col);
+            constexpr int tot_a8 = (C * C) >> 3;
+            #pragma unroll
+            for (int idx = tid; idx < tot_a8; idx += 128) {
+                int r = idx >> 3;
+                int col = (idx & 7) << 3;
+                *(uint4*)(s_mat + r * MAT_LD + col) = __ldg((const uint4*)(Ac + r * C + col));
             }
         }
         __syncthreads();
 
         for (int mt = 0; mt < 4; mt++) {
             int mc = mt * 16;
-            unsigned a0 = *(const unsigned*)(s_mat + q_row0 * MAT_LD + mc + c0);
-            unsigned a1 = *(const unsigned*)(s_mat + q_row8 * MAT_LD + mc + c0);
-            unsigned a2 = *(const unsigned*)(s_mat + q_row0 * MAT_LD + mc + c0 + 8);
-            unsigned a3 = *(const unsigned*)(s_mat + q_row8 * MAT_LD + mc + c0 + 8);
+            unsigned a0, a1, a2, a3;
+            llm_fa_ldm_x4(a0, a1, a2, a3, &s_mat[(q_warp + lr) * MAT_LD + mc + lc]);
             #pragma unroll
-            for (int vt = 0; vt < 4; vt++) {
-                int ncol = vt * 8 + r0;
-                unsigned b0 = llm_fa_pack_b2(s_vnew[(mc + c0) * S_LD + ncol], s_vnew[(mc + c0 + 1) * S_LD + ncol]);
-                unsigned b1 = llm_fa_pack_b2(s_vnew[(mc + c0 + 8) * S_LD + ncol], s_vnew[(mc + c0 + 9) * S_LD + ncol]);
-                llm_fa_mma16x8(acc[vt][0], acc[vt][1], acc[vt][2], acc[vt][3], a0, a1, a2, a3, b0, b1);
+            for (int vt = 0; vt < 4; vt += 2) {
+                unsigned b0_0, b1_0, b0_1, b1_1;
+                llm_fa_ldm_x4_trans(b0_0, b1_0, b0_1, b1_1, &s_vnew[(mc + lr) * S_LD + vt * 8 + lc]);
+                llm_fa_mma16x8(acc[vt][0], acc[vt][1], acc[vt][2], acc[vt][3], a0, a1, a2, a3, b0_0, b1_0);
+                llm_fa_mma16x8(acc[vt + 1][0], acc[vt + 1][1], acc[vt + 1][2], acc[vt + 1][3], a0, a1, a2, a3, b0_1, b1_1);
             }
         }
 
@@ -1069,11 +1114,12 @@ __global__ void __launch_bounds__(128) llm_gdn_chunk_scan_fwd_tc_kernel(
             __syncthreads();
             {
                 const __nv_bfloat16* Kc = k_g_in + off_k;
-                int tot_w2 = (C * dk) >> 1;
-                for (int idx = tid; idx < tot_w2; idx += 128) {
-                    int r = (idx << 1) / dk;
-                    int col = (idx << 1) % dk;
-                    *(unsigned*)(s_mat + r * MAT_LD + col) = *(const unsigned*)(Kc + (long)r * dk + col);
+                int dk8 = dk >> 3;
+                int tot_w8 = C * dk8;
+                for (int idx = tid; idx < tot_w8; idx += 128) {
+                    int r = idx / dk8;
+                    int col = (idx - r * dk8) << 3;
+                    *(uint4*)(s_mat + r * MAT_LD + col) = __ldg((const uint4*)(Kc + (long)r * dk + col));
                 }
             }
             __syncthreads();
@@ -1081,28 +1127,25 @@ __global__ void __launch_bounds__(128) llm_gdn_chunk_scan_fwd_tc_kernel(
             float dec = chunk_decay[(long)bvh * NC + c];
             #pragma unroll
             for (int kt = 0; kt < 2; kt++) {
-                int kr0 = k_warp + kt * 16 + r0;
-                int kr8 = k_warp + kt * 16 + r8;
+                int k_row_base = k_warp + kt * 16;
                 #pragma unroll
                 for (int vt = 0; vt < 4; vt++) {
                     S_reg[kt][vt][0] *= dec; S_reg[kt][vt][1] *= dec;
                     S_reg[kt][vt][2] *= dec; S_reg[kt][vt][3] *= dec;
                 }
-                if (kr0 < dk) {
+                if (k_row_base < dk) {
                     for (int mt = 0; mt < 4; mt++) {
                         int mc = mt * 16;
-                        // A = k_g^T[kr, mc + c0..c0+15] = s_mat[(mc + t) * MAT_LD + kr]
-                        unsigned a0 = llm_fa_pack_b2(s_mat[(mc + c0) * MAT_LD + kr0], s_mat[(mc + c0 + 1) * MAT_LD + kr0]);
-                        unsigned a1 = llm_fa_pack_b2(s_mat[(mc + c0) * MAT_LD + kr8], s_mat[(mc + c0 + 1) * MAT_LD + kr8]);
-                        unsigned a2 = llm_fa_pack_b2(s_mat[(mc + c0 + 8) * MAT_LD + kr0], s_mat[(mc + c0 + 9) * MAT_LD + kr0]);
-                        unsigned a3 = llm_fa_pack_b2(s_mat[(mc + c0 + 8) * MAT_LD + kr8], s_mat[(mc + c0 + 9) * MAT_LD + kr8]);
+                        unsigned a0, a1, a2, a3;
+                        llm_fa_ldm_x4_trans(a0, a2, a1, a3, &s_mat[(mc + lr) * MAT_LD + k_row_base + lc]);
                         #pragma unroll
-                        for (int vt = 0; vt < 4; vt++) {
-                            int ncol = vt * 8 + r0;
-                            unsigned b0 = llm_fa_pack_b2(s_vnew[(mc + c0) * S_LD + ncol], s_vnew[(mc + c0 + 1) * S_LD + ncol]);
-                            unsigned b1 = llm_fa_pack_b2(s_vnew[(mc + c0 + 8) * S_LD + ncol], s_vnew[(mc + c0 + 9) * S_LD + ncol]);
+                        for (int vt = 0; vt < 4; vt += 2) {
+                            unsigned b0_0, b1_0, b0_1, b1_1;
+                            llm_fa_ldm_x4_trans(b0_0, b1_0, b0_1, b1_1, &s_vnew[(mc + lr) * S_LD + vt * 8 + lc]);
                             llm_fa_mma16x8(S_reg[kt][vt][0], S_reg[kt][vt][1], S_reg[kt][vt][2], S_reg[kt][vt][3],
-                                a0, a1, a2, a3, b0, b1);
+                                a0, a1, a2, a3, b0_0, b1_0);
+                            llm_fa_mma16x8(S_reg[kt][vt + 1][0], S_reg[kt][vt + 1][1], S_reg[kt][vt + 1][2], S_reg[kt][vt + 1][3],
+                                a0, a1, a2, a3, b0_1, b1_1);
                         }
                     }
                 }
@@ -1170,9 +1213,9 @@ __global__ void __launch_bounds__(128) llm_gdn_chunk_scan_bwd_tc_kernel(
     int r8 = r0 + 8;
     int c0 = (lane & 3) << 1;
 
-    __shared__ __nv_bfloat16 s_S[128 * S_LD];     // 10.0 KB (dS in BF16)
-    __shared__ __nv_bfloat16 s_mat[64 * MAT_LD];  // 17.0 KB
-    __shared__ __nv_bfloat16 s_buf[64 * S_LD];    // 5.0 KB (dO then d_v_new)
+    alignas(16) __shared__ __nv_bfloat16 s_S[128 * S_LD];     // 10.0 KB (dS in BF16)
+    alignas(16) __shared__ __nv_bfloat16 s_mat[64 * MAT_LD];  // 17.0 KB
+    alignas(16) __shared__ __nv_bfloat16 s_buf[64 * S_LD];    // 5.0 KB (dO then d_v_new)
     __shared__ float s_dc_red[4];
 
     float dS_reg[2][4][4];
@@ -1184,8 +1227,11 @@ __global__ void __launch_bounds__(128) llm_gdn_chunk_scan_bwd_tc_kernel(
 
     int nk_tiles = dk >> 4;
     int k_warp = warp * 32;
-    int q_row0 = warp * 16 + r0;
-    int q_row8 = warp * 16 + r8;
+    int q_warp = warp * 16;
+    int q_row0 = q_warp + r0;
+    int q_row8 = q_warp + r8;
+    int lr = lane & 15;
+    int lc = (lane >> 4) << 3;
     int dkd = dk * dv;
 
     for (int c = NC - 1; c >= 0; c--) {
@@ -1234,71 +1280,78 @@ __global__ void __launch_bounds__(128) llm_gdn_chunk_scan_bwd_tc_kernel(
         long off_k = ((long)bvh * T_pad + (long)c * C) * dk;
         long off_v = ((long)bvh * T_pad + (long)c * C) * dv + v0;
 
-        // 2. Load dO[c] (64 x 32) -> s_buf, A_qk[c] (64 x 64) -> s_mat
+        // 2. Load dO[c] (64 x 32) -> s_buf, A_qk[c] (64 x 64) -> s_mat (128-bit uint4!)
         {
             const __nv_bfloat16* dOc = dO_in + off_v;
-            int tot_v2 = (C * BV) >> 1;
-            for (int idx = tid; idx < tot_v2; idx += 128) {
-                int r = (idx << 1) / BV;
-                int col = (idx << 1) % BV;
-                *(unsigned*)(s_buf + r * S_LD + col) = (v0 + col + 1 < dv)
-                    ? *(const unsigned*)(dOc + (long)r * dv + col) : 0u;
+            if ((dv & 7) == 0 && (v0 + BV) <= dv) {
+                constexpr int tot_v8 = (C * BV) >> 3;
+                #pragma unroll
+                for (int idx = tid; idx < tot_v8; idx += 128) {
+                    int r = idx >> 2;
+                    int col = (idx & 3) << 3;
+                    *(uint4*)(s_buf + r * S_LD + col) = __ldg((const uint4*)(dOc + (long)r * dv + col));
+                }
+            } else {
+                int tot_v2 = (C * BV) >> 1;
+                for (int idx = tid; idx < tot_v2; idx += 128) {
+                    int r = (idx << 1) / BV;
+                    int col = (idx << 1) % BV;
+                    *(unsigned*)(s_buf + r * S_LD + col) = (v0 + col + 1 < dv)
+                        ? *(const unsigned*)(dOc + (long)r * dv + col) : 0u;
+                }
             }
             const __nv_bfloat16* Ac = A_qk_in + ((long)bvh * NC + c) * (C * C);
-            int tot_a2 = (C * C) >> 1;
-            for (int idx = tid; idx < tot_a2; idx += 128) {
-                int r = (idx << 1) / C;
-                int col = (idx << 1) % C;
-                *(unsigned*)(s_mat + r * MAT_LD + col) = *(const unsigned*)(Ac + r * C + col);
+            constexpr int tot_a8 = (C * C) >> 3;
+            #pragma unroll
+            for (int idx = tid; idx < tot_a8; idx += 128) {
+                int r = idx >> 3;
+                int col = (idx & 7) << 3;
+                *(uint4*)(s_mat + r * MAT_LD + col) = __ldg((const uint4*)(Ac + r * C + col));
             }
         }
         __syncthreads();
 
-        // 3. dvn = A_qk[c]^T @ dO[c]
+        // 3. dvn = A_qk[c]^T @ dO[c] (ldmatrix.x4.trans!)
         float dvn[4][4];
         #pragma unroll
         for (int vt = 0; vt < 4; vt++) dvn[vt][0] = dvn[vt][1] = dvn[vt][2] = dvn[vt][3] = 0.0f;
 
         for (int mt = 0; mt < 4; mt++) {
             int mc = mt * 16;
-            // A = A_qk^T[q_row, mc + c0..c0+15] = s_mat[(mc + t) * MAT_LD + q_row]
-            unsigned a0 = llm_fa_pack_b2(s_mat[(mc + c0) * MAT_LD + q_row0], s_mat[(mc + c0 + 1) * MAT_LD + q_row0]);
-            unsigned a1 = llm_fa_pack_b2(s_mat[(mc + c0) * MAT_LD + q_row8], s_mat[(mc + c0 + 1) * MAT_LD + q_row8]);
-            unsigned a2 = llm_fa_pack_b2(s_mat[(mc + c0 + 8) * MAT_LD + q_row0], s_mat[(mc + c0 + 9) * MAT_LD + q_row0]);
-            unsigned a3 = llm_fa_pack_b2(s_mat[(mc + c0 + 8) * MAT_LD + q_row8], s_mat[(mc + c0 + 9) * MAT_LD + q_row8]);
+            unsigned a0, a1, a2, a3;
+            llm_fa_ldm_x4_trans(a0, a2, a1, a3, &s_mat[(mc + lr) * MAT_LD + q_warp + lc]);
             #pragma unroll
-            for (int vt = 0; vt < 4; vt++) {
-                int ncol = vt * 8 + r0;
-                unsigned b0 = llm_fa_pack_b2(s_buf[(mc + c0) * S_LD + ncol], s_buf[(mc + c0 + 1) * S_LD + ncol]);
-                unsigned b1 = llm_fa_pack_b2(s_buf[(mc + c0 + 8) * S_LD + ncol], s_buf[(mc + c0 + 9) * S_LD + ncol]);
-                llm_fa_mma16x8(dvn[vt][0], dvn[vt][1], dvn[vt][2], dvn[vt][3], a0, a1, a2, a3, b0, b1);
+            for (int vt = 0; vt < 4; vt += 2) {
+                unsigned b0_0, b1_0, b0_1, b1_1;
+                llm_fa_ldm_x4_trans(b0_0, b1_0, b0_1, b1_1, &s_buf[(mc + lr) * S_LD + vt * 8 + lc]);
+                llm_fa_mma16x8(dvn[vt][0], dvn[vt][1], dvn[vt][2], dvn[vt][3], a0, a1, a2, a3, b0_0, b1_0);
+                llm_fa_mma16x8(dvn[vt + 1][0], dvn[vt + 1][1], dvn[vt + 1][2], dvn[vt + 1][3], a0, a1, a2, a3, b0_1, b1_1);
             }
         }
 
-        // 4. If c < NC - 1: dvn += k_g[c] @ s_S
+        // 4. If c < NC - 1: dvn += k_g[c] @ s_S (128-bit uint4 + ldmatrix!)
         if (c + 1 < NC) {
             __syncthreads();
             const __nv_bfloat16* Kc = k_g_in + off_k;
-            int tot_w2 = (C * dk) >> 1;
-            for (int idx = tid; idx < tot_w2; idx += 128) {
-                int r = (idx << 1) / dk;
-                int col = (idx << 1) % dk;
-                *(unsigned*)(s_mat + r * MAT_LD + col) = *(const unsigned*)(Kc + (long)r * dk + col);
+            int dk8 = dk >> 3;
+            int tot_w8 = C * dk8;
+            for (int idx = tid; idx < tot_w8; idx += 128) {
+                int r = idx / dk8;
+                int col = (idx - r * dk8) << 3;
+                *(uint4*)(s_mat + r * MAT_LD + col) = __ldg((const uint4*)(Kc + (long)r * dk + col));
             }
             __syncthreads();
 
             for (int kt = 0; kt < nk_tiles; kt++) {
                 int kc = kt * 16;
-                unsigned a0 = *(const unsigned*)(s_mat + q_row0 * MAT_LD + kc + c0);
-                unsigned a1 = *(const unsigned*)(s_mat + q_row8 * MAT_LD + kc + c0);
-                unsigned a2 = *(const unsigned*)(s_mat + q_row0 * MAT_LD + kc + c0 + 8);
-                unsigned a3 = *(const unsigned*)(s_mat + q_row8 * MAT_LD + kc + c0 + 8);
+                unsigned a0, a1, a2, a3;
+                llm_fa_ldm_x4(a0, a1, a2, a3, &s_mat[(q_warp + lr) * MAT_LD + kc + lc]);
                 #pragma unroll
-                for (int vt = 0; vt < 4; vt++) {
-                    int ncol = vt * 8 + r0;
-                    unsigned b0 = llm_fa_pack_b2(s_S[(kc + c0) * S_LD + ncol], s_S[(kc + c0 + 1) * S_LD + ncol]);
-                    unsigned b1 = llm_fa_pack_b2(s_S[(kc + c0 + 8) * S_LD + ncol], s_S[(kc + c0 + 9) * S_LD + ncol]);
-                    llm_fa_mma16x8(dvn[vt][0], dvn[vt][1], dvn[vt][2], dvn[vt][3], a0, a1, a2, a3, b0, b1);
+                for (int vt = 0; vt < 4; vt += 2) {
+                    unsigned b0_0, b1_0, b0_1, b1_1;
+                    llm_fa_ldm_x4_trans(b0_0, b1_0, b0_1, b1_1, &s_S[(kc + lr) * S_LD + vt * 8 + lc]);
+                    llm_fa_mma16x8(dvn[vt][0], dvn[vt][1], dvn[vt][2], dvn[vt][3], a0, a1, a2, a3, b0_0, b1_0);
+                    llm_fa_mma16x8(dvn[vt + 1][0], dvn[vt + 1][1], dvn[vt + 1][2], dvn[vt + 1][3], a0, a1, a2, a3, b0_1, b1_1);
                 }
             }
         }
@@ -1319,11 +1372,12 @@ __global__ void __launch_bounds__(128) llm_gdn_chunk_scan_bwd_tc_kernel(
             __syncthreads();
             {
                 const __nv_bfloat16* Qc = q_g_in + off_k;
-                int tot_w2 = (C * dk) >> 1;
-                for (int idx = tid; idx < tot_w2; idx += 128) {
-                    int r = (idx << 1) / dk;
-                    int col = (idx << 1) % dk;
-                    *(unsigned*)(s_mat + r * MAT_LD + col) = *(const unsigned*)(Qc + (long)r * dk + col);
+                int dk8 = dk >> 3;
+                int tot_w8 = C * dk8;
+                for (int idx = tid; idx < tot_w8; idx += 128) {
+                    int r = idx / dk8;
+                    int col = (idx - r * dk8) << 3;
+                    *(uint4*)(s_mat + r * MAT_LD + col) = __ldg((const uint4*)(Qc + (long)r * dk + col));
                 }
             }
             __syncthreads();
@@ -1331,27 +1385,25 @@ __global__ void __launch_bounds__(128) llm_gdn_chunk_scan_bwd_tc_kernel(
             float dec = chunk_decay[(long)bvh * NC + c];
             #pragma unroll
             for (int kt = 0; kt < 2; kt++) {
-                int kr0 = k_warp + kt * 16 + r0;
-                int kr8 = k_warp + kt * 16 + r8;
+                int k_row_base = k_warp + kt * 16;
                 #pragma unroll
                 for (int vt = 0; vt < 4; vt++) {
                     dS_reg[kt][vt][0] *= dec; dS_reg[kt][vt][1] *= dec;
                     dS_reg[kt][vt][2] *= dec; dS_reg[kt][vt][3] *= dec;
                 }
-                if (kr0 < dk) {
+                if (k_row_base < dk) {
                     for (int mt = 0; mt < 4; mt++) {
                         int mc = mt * 16;
-                        unsigned a0 = llm_fa_pack_b2(s_mat[(mc + c0) * MAT_LD + kr0], s_mat[(mc + c0 + 1) * MAT_LD + kr0]);
-                        unsigned a1 = llm_fa_pack_b2(s_mat[(mc + c0) * MAT_LD + kr8], s_mat[(mc + c0 + 1) * MAT_LD + kr8]);
-                        unsigned a2 = llm_fa_pack_b2(s_mat[(mc + c0 + 8) * MAT_LD + kr0], s_mat[(mc + c0 + 9) * MAT_LD + kr0]);
-                        unsigned a3 = llm_fa_pack_b2(s_mat[(mc + c0 + 8) * MAT_LD + kr8], s_mat[(mc + c0 + 9) * MAT_LD + kr8]);
+                        unsigned a0, a1, a2, a3;
+                        llm_fa_ldm_x4_trans(a0, a2, a1, a3, &s_mat[(mc + lr) * MAT_LD + k_row_base + lc]);
                         #pragma unroll
-                        for (int vt = 0; vt < 4; vt++) {
-                            int ncol = vt * 8 + r0;
-                            unsigned b0 = llm_fa_pack_b2(s_buf[(mc + c0) * S_LD + ncol], s_buf[(mc + c0 + 1) * S_LD + ncol]);
-                            unsigned b1 = llm_fa_pack_b2(s_buf[(mc + c0 + 8) * S_LD + ncol], s_buf[(mc + c0 + 9) * S_LD + ncol]);
+                        for (int vt = 0; vt < 4; vt += 2) {
+                            unsigned b0_0, b1_0, b0_1, b1_1;
+                            llm_fa_ldm_x4_trans(b0_0, b1_0, b0_1, b1_1, &s_buf[(mc + lr) * S_LD + vt * 8 + lc]);
                             llm_fa_mma16x8(dS_reg[kt][vt][0], dS_reg[kt][vt][1], dS_reg[kt][vt][2], dS_reg[kt][vt][3],
-                                a0, a1, a2, a3, b0, b1);
+                                a0, a1, a2, a3, b0_0, b1_0);
+                            llm_fa_mma16x8(dS_reg[kt][vt + 1][0], dS_reg[kt][vt + 1][1], dS_reg[kt][vt + 1][2], dS_reg[kt][vt + 1][3],
+                                a0, a1, a2, a3, b0_1, b1_1);
                         }
                     }
                 }
@@ -1367,33 +1419,32 @@ __global__ void __launch_bounds__(128) llm_gdn_chunk_scan_bwd_tc_kernel(
             }
             {
                 const __nv_bfloat16* Wc = W_in + off_k;
-                int tot_w2 = (C * dk) >> 1;
-                for (int idx = tid; idx < tot_w2; idx += 128) {
-                    int r = (idx << 1) / dk;
-                    int col = (idx << 1) % dk;
-                    *(unsigned*)(s_mat + r * MAT_LD + col) = *(const unsigned*)(Wc + (long)r * dk + col);
+                int dk8 = dk >> 3;
+                int tot_w8 = C * dk8;
+                for (int idx = tid; idx < tot_w8; idx += 128) {
+                    int r = idx / dk8;
+                    int col = (idx - r * dk8) << 3;
+                    *(uint4*)(s_mat + r * MAT_LD + col) = __ldg((const uint4*)(Wc + (long)r * dk + col));
                 }
             }
             __syncthreads();
 
             #pragma unroll
             for (int kt = 0; kt < 2; kt++) {
-                int kr0 = k_warp + kt * 16 + r0;
-                int kr8 = k_warp + kt * 16 + r8;
-                if (kr0 < dk) {
+                int k_row_base = k_warp + kt * 16;
+                if (k_row_base < dk) {
                     for (int mt = 0; mt < 4; mt++) {
                         int mc = mt * 16;
-                        unsigned a0 = llm_fa_pack_b2(s_mat[(mc + c0) * MAT_LD + kr0], s_mat[(mc + c0 + 1) * MAT_LD + kr0]);
-                        unsigned a1 = llm_fa_pack_b2(s_mat[(mc + c0) * MAT_LD + kr8], s_mat[(mc + c0 + 1) * MAT_LD + kr8]);
-                        unsigned a2 = llm_fa_pack_b2(s_mat[(mc + c0 + 8) * MAT_LD + kr0], s_mat[(mc + c0 + 9) * MAT_LD + kr0]);
-                        unsigned a3 = llm_fa_pack_b2(s_mat[(mc + c0 + 8) * MAT_LD + kr8], s_mat[(mc + c0 + 9) * MAT_LD + kr8]);
+                        unsigned a0, a1, a2, a3;
+                        llm_fa_ldm_x4_trans(a0, a2, a1, a3, &s_mat[(mc + lr) * MAT_LD + k_row_base + lc]);
                         #pragma unroll
-                        for (int vt = 0; vt < 4; vt++) {
-                            int ncol = vt * 8 + r0;
-                            unsigned b0 = llm_fa_pack_b2(s_buf[(mc + c0) * S_LD + ncol], s_buf[(mc + c0 + 1) * S_LD + ncol]);
-                            unsigned b1 = llm_fa_pack_b2(s_buf[(mc + c0 + 8) * S_LD + ncol], s_buf[(mc + c0 + 9) * S_LD + ncol]);
+                        for (int vt = 0; vt < 4; vt += 2) {
+                            unsigned b0_0, b1_0, b0_1, b1_1;
+                            llm_fa_ldm_x4_trans(b0_0, b1_0, b0_1, b1_1, &s_buf[(mc + lr) * S_LD + vt * 8 + lc]);
                             llm_fa_mma16x8(dS_reg[kt][vt][0], dS_reg[kt][vt][1], dS_reg[kt][vt][2], dS_reg[kt][vt][3],
-                                a0, a1, a2, a3, b0, b1);
+                                a0, a1, a2, a3, b0_0, b1_0);
+                            llm_fa_mma16x8(dS_reg[kt][vt + 1][0], dS_reg[kt][vt + 1][1], dS_reg[kt][vt + 1][2], dS_reg[kt][vt + 1][3],
+                                a0, a1, a2, a3, b0_1, b1_1);
                         }
                     }
                 }
@@ -1658,6 +1709,44 @@ __global__ void llm_gdn_chunk_bwd_finalize_qkvb_kernel(
         float eg_end  = s_eg_end[i];
         long qk_off = sc_idx * dk;
         float db = 0.0f;
+#if !defined(LLM_PRECISION_FLOAT)
+        if ((dk & 7) == 0) {
+            int dk8 = dk >> 3;
+            for (int d8 = lane; d8 < dk8; d8 += 32) {
+                uint4 r_kbl = __ldg(((const uint4*)(d_k_beta_from_L + qk_off)) + d8);
+                uint4 r_kbg = __ldg(((const uint4*)(d_k_beta_g + qk_off)) + d8);
+                uint4 r_k   = __ldg(((const uint4*)(K + qk_off)) + d8);
+                uint4 r_dq  = __ldg(((const uint4*)(dQ_out + qk_off)) + d8);
+                uint4 r_dqg = __ldg(((const uint4*)(d_q_g + qk_off)) + d8);
+                uint4 r_dk  = __ldg(((const uint4*)(dK_out + qk_off)) + d8);
+                uint4 r_dkg = __ldg(((const uint4*)(d_k_g + qk_off)) + d8);
+                const __nv_bfloat162* pkbl = (const __nv_bfloat162*)&r_kbl;
+                const __nv_bfloat162* pkbg = (const __nv_bfloat162*)&r_kbg;
+                const __nv_bfloat162* pk   = (const __nv_bfloat162*)&r_k;
+                __nv_bfloat162* pdq        = (__nv_bfloat162*)&r_dq;
+                const __nv_bfloat162* pdqg = (const __nv_bfloat162*)&r_dqg;
+                __nv_bfloat162* pdk        = (__nv_bfloat162*)&r_dk;
+                const __nv_bfloat162* pdkg = (const __nv_bfloat162*)&r_dkg;
+                #pragma unroll
+                for (int u = 0; u < 4; u++) {
+                    float2 fkbl = __bfloat1622float2(pkbl[u]);
+                    float2 fkbg = __bfloat1622float2(pkbg[u]);
+                    float2 fk   = __bfloat1622float2(pk[u]);
+                    float2 fdq  = __bfloat1622float2(pdq[u]);
+                    float2 fdqg = __bfloat1622float2(pdqg[u]);
+                    float2 fdk  = __bfloat1622float2(pdk[u]);
+                    float2 fdkg = __bfloat1622float2(pdkg[u]);
+                    float dkb0 = fkbl.x + fkbg.x * eg_prev;
+                    float dkb1 = fkbl.y + fkbg.y * eg_prev;
+                    db += dkb0 * fk.x + dkb1 * fk.y;
+                    pdq[u] = __floats2bfloat162_rn(fdq.x + fdqg.x * eg_prev, fdq.y + fdqg.y * eg_prev);
+                    pdk[u] = __floats2bfloat162_rn(fdk.x + dkb0 * bi + fdkg.x * eg_end, fdk.y + dkb1 * bi + fdkg.y * eg_end);
+                }
+                ((uint4*)(dQ_out + qk_off))[d8] = r_dq;
+                ((uint4*)(dK_out + qk_off))[d8] = r_dk;
+            }
+        } else
+#endif
         for (int d = lane; d < dk; d += 32) {
             float dkb_tot = llm_to_f32(d_k_beta_from_L[qk_off + d]) + llm_to_f32(d_k_beta_g[qk_off + d]) * eg_prev;
             float kv = llm_to_f32(K[qk_off + d]);
@@ -1666,6 +1755,25 @@ __global__ void llm_gdn_chunk_bwd_finalize_qkvb_kernel(
             dK_out[qk_off + d] = llm_from_f32(llm_to_f32(dK_out[qk_off + d]) + dkb_tot * bi + llm_to_f32(d_k_g[qk_off + d]) * eg_end);
         }
         long v_off = sc_idx * dv;
+#if !defined(LLM_PRECISION_FLOAT)
+        if ((dv & 7) == 0) {
+            int dv8 = dv >> 3;
+            for (int d8 = lane; d8 < dv8; d8 += 32) {
+                uint4 r_dvb = __ldg(((const uint4*)(d_v_beta + v_off)) + d8);
+                uint4 r_v   = __ldg(((const uint4*)(V + v_off)) + d8);
+                __nv_bfloat162* pdvb = (__nv_bfloat162*)&r_dvb;
+                const __nv_bfloat162* pv = (const __nv_bfloat162*)&r_v;
+                #pragma unroll
+                for (int u = 0; u < 4; u++) {
+                    float2 fdvb = __bfloat1622float2(pdvb[u]);
+                    float2 fv   = __bfloat1622float2(pv[u]);
+                    db += fdvb.x * fv.x + fdvb.y * fv.y;
+                    pdvb[u] = __floats2bfloat162_rn(fdvb.x * bi, fdvb.y * bi);
+                }
+                ((uint4*)(dV_out + v_off))[d8] = r_dvb;
+            }
+        } else
+#endif
         for (int d = lane; d < dv; d += 32) {
             float dvb = llm_to_f32(d_v_beta[v_off + d]);
             db += dvb * llm_to_f32(V[v_off + d]);
